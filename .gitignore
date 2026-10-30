@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build artifacts
+build/
+dist/
+old_builds/
+*.spec.bak
+
+# Logs
+*.log
+
+# Backups
+*.bak
+
+# Agent/session data
+skyv.json
+
+# Env
+.venv/
+venv/
+.env
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store
