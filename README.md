@@ -10,6 +10,9 @@
 - **نافذة واحدة فقط** — إعادة التشغيل تركّز النافذة المفتوحة بدل فتح ثانية (mutex)
 - واجهة داكنة + لغتين (عربي / English)
 - زر إلغاء التحميل أثناء التنزيل
+- **تحديث تلقائي من GitHub** — يشغّل exe الحصري عند الإقلاع، وإن وُجد إصدار أحدث
+  (مقارنة بنسخة `APP_VERSION` في `main.py`) يطلب منك التحديث، وينزّل الأصل
+  (`skyV.exe`) من الرابط الرسمي للإصدار الجديد.
 
 ## المتطلبات
 - Windows + Python **3.11 أو أحدث** (yt-dlp أعلن إهمال Python 3.10)
@@ -30,11 +33,25 @@ python main.py
 pyinstaller --noconfirm --onefile --windowed --name skyV --icon icon.ico `
   --collect-all yt_dlp_ejs --collect-all imageio_ffmpeg `
   --hidden-import yt_dlp_ejs --hidden-import brotli --hidden-import websockets `
-  main.py
+  --hidden-import yt_dlp.extractor.spotify main.py
 ```
 الناتج: `dist\skyV.exe`
 
 > عند نشر التطبيق على جهاز آخر يجب تثبيت **Deno** عليه أيضاً لعمل جودات يوتيوب الكاملة.
+
+## التحديث التلقائي (Auto-update)
+
+عند تشغيل نسخة frozen (الـ exe المبني)، يقارن التطبيق النسخة الحالية
+(`APP_VERSION` في `main.py`) مع أحدث إصدار من مستودع GitHub
+(`FZA3HA/skyV`). إذا كان الأحدث أكبر:
+
+- يعرض رسالة تأكيد: «A new version (X.Y.Z) is available. Update now?»
+- لو أكّدت → ينزّل الأصل (`skyV.exe`) من رابط الإصدار على GitHub
+  (دون ما تكتب رابطاً يدوياً) وينسخه فوق ملف الـ exe الحالي، ثم
+  تغادر البرنامج (يبدأ التطبيق بالنسخة الجديدة عند التشغيل التالي).
+
+ملاحظة: على ويندوز لا يمكن استبدال ملف exe وهو قيد التشغيل أصلاً،
+لذلك الاستبدال يكتمل عند إغلاق البرنامج الحالي والتشغيل من جديد.
 
 ## استكشاف الأخطاء
 

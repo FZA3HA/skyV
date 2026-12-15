@@ -1443,9 +1443,84 @@ def ensure_single_instance():
         return True                        # عند أي شك: اسمح بالتشغيل
 
 
+# ---------------------------------------------------------------------------
+# Auto-update from GitHub releases
+# ---------------------------------------------------------------------------
+APP_VERSION = "1.0.0"
+GITHUB_REPO = "FZA3HA/skyV"
+UPDATE_ASSET = "skyV.exe"
+_GITHUB_API = "https://api.github.com/repos/" + GITHUB_REPO
+
+
+def _version_key(version):
+    """Convert '2.0.0' -> (2, 0, 0) for comparison."""
+    return tuple(int(p) for p in version.split("."))
+
+
+def check_for_update():
+    """Return (latest_version, asset_url) if a newer release exists, else None."""
+    try:
+        req = urllib.request.Request(
+            _GITHUB_API + "/releases/latest",
+            headers={"User-Agent": "skyV-updater/1.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.load(resp)
+    except Exception as e:
+        logging.warning("update check failed: %s", e)
+        return None
+    tag = data.get("tag_name") or data.get("name") or ""
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", tag)
+    if not m:
+        return None
+    latest = m.group(1)
+    if _version_key(latest) <= _version_key(APP_VERSION):
+        return None
+    for asset in data.get("assets", []):
+        if asset.get("name") == UPDATE_ASSET:
+            return (latest, asset["browser_download_url"])
+    return None
+
+
+def install_update(asset_url):
+    """Download the update asset and replace the running exe."""
+    fd, tmp_path = tempfile.mkstemp(suffix=".exe", prefix="skyV_update_")
+    os.close(fd)
+    try:
+        urllib.request.urlretrieve(asset_url, tmp_path)
+        target = sys.executable
+        shutil.copyfile(tmp_path, target)
+        return True
+    except Exception as e:
+        logging.error("update install failed: %s", e)
+        return False
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
 if __name__ == '__main__':
     if not ensure_single_instance():
         sys.exit(0)
+    if getattr(sys, "frozen", False):
+        update_info = check_for_update()
+        if update_info:
+            latest_version, asset_url = update_info
+            if messagebox.askyesno(
+                    "skyV",
+                    "A new version (" + latest_version + ") is available.\nUpdate now?"):
+                if install_update(asset_url):
+                    messagebox.showinfo(
+                        "skyV",
+                        "Update installed. The application will restart.")
+                    # Exit the current process so the new version is
+                    # used on the next start.
+                    os._exit(0)
+                else:
+                    messagebox.showerror(
+                        "skyV",
+                        "Failed to download or install the update.")
     root = tk.Tk()
     app = SkyVDownloaderApp(root)
     root.mainloop()
