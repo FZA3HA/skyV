@@ -494,8 +494,8 @@ class SkyVDownloaderApp:
                 "err_title": "تنبيه انقطاع الإنترنت أو خطأ",
                 "no_internet_msg": "عذراً يا صاحبي، جهازك غير متصل بالإنترنت حالياً! 🔌",
                 "err_text": "حدث خطأ:\n",
-                "watermark_prefix": "تواصل معي عبر البريد: ",
-                "email": "fza3ha10@gmail.com",
+                "watermark_prefix": "تواصل معي عبر الرابط: ",
+                "email": "https://fza3ha.github.io/",
                 "help_title": "مميزات التطبيق",
                 "help_text": (
                     "1. تحميل الفيديو بجودات متعددة (تُكتشف تلقائياً من الرابط).\n"
@@ -537,8 +537,8 @@ class SkyVDownloaderApp:
                 "err_title": "Connection or Download Error",
                 "no_internet_msg": "Oops! Your device is not connected to the internet. 🔌",
                 "err_text": "An error occurred:\n",
-                "watermark_prefix": "Contact me via Email: ",
-                "email": "fza3ha10@gmail.com",
+                "watermark_prefix": "Contact me via Link: ",
+                "email": "https://fza3ha.github.io/",
                 "help_title": "App Features",
                 "help_text": (
                     "1. Download videos in multiple qualities (auto-detected from the link).\n"
@@ -758,25 +758,22 @@ class SkyVDownloaderApp:
         self.watermark_email_lbl = tk.Label(email_frame, font=("Segoe UI", 8, "bold underline"),
                                             cursor="hand2")
         self.watermark_email_lbl.pack(side=tk.LEFT, padx=5)
-        self.watermark_email_lbl.bind("<Button-1>", lambda e: self.open_email_compose())
+        self.watermark_email_lbl.bind("<Button-1>", lambda e: self.open_contact_link())
 
     def show_help_dialog(self):
         lang = self.lang_var.get()
         t = self.texts.get(lang, self.texts["عربي"])
         messagebox.showinfo(t["help_title"], t["help_text"])
 
-    def open_email_compose(self):
-        """يفتح جيميل المستخدم على نافذة رسالة جديدة موجّهة للإيميل مباشرة."""
+    def open_contact_link(self):
+        """يفتح الرابط المذكور في الواجهة في المتصفح."""
         lang = self.lang_var.get()
         t = self.texts.get(lang, self.texts["عربي"])
-        gmail_url = (
-            "https://mail.google.com/mail/?view=cm&fs=1"
-            f"&to={urllib.parse.quote(t['email'])}"
-        )
+        url = t.get("email") or "https://fza3ha.github.io/"
         try:
-            webbrowser.open(gmail_url)
+            webbrowser.open(url)
         except Exception as exc:
-            logging.warning("تعذر فتح جيميل: %s", exc)
+            logging.warning("تعذر فتح الرابط: %s", exc)
 
     def _default_quality_label(self, lang):
         return "Best Available" if lang == "English" else "أعلى جودة متاحة"
