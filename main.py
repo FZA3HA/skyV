@@ -1443,7 +1443,7 @@ def ensure_single_instance():
 # ---------------------------------------------------------------------------
 # Auto-update from GitHub releases
 # ---------------------------------------------------------------------------
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.0"
 GITHUB_REPO = "FZA3HA/skyV"
 UPDATE_ASSET = "skyV.exe"
 _GITHUB_API = "https://api.github.com/repos/" + GITHUB_REPO
