@@ -494,8 +494,9 @@ class SkyVDownloaderApp:
                 "err_title": "تنبيه انقطاع الإنترنت أو خطأ",
                 "no_internet_msg": "عذراً يا صاحبي، جهازك غير متصل بالإنترنت حالياً! 🔌",
                 "err_text": "حدث خطأ:\n",
-                "watermark_prefix": "تواصل معي عبر الرابط: ",
-                "email": "https://fza3ha.github.io/",
+                "watermark_prefix": "",
+                "email": "تواصل مع المطور",
+                "contact_url": "https://fza3ha.github.io/",
                 "help_title": "مميزات التطبيق",
                 "help_text": (
                     "1. تحميل الفيديو بجودات متعددة (تُكتشف تلقائياً من الرابط).\n"
@@ -537,8 +538,9 @@ class SkyVDownloaderApp:
                 "err_title": "Connection or Download Error",
                 "no_internet_msg": "Oops! Your device is not connected to the internet. 🔌",
                 "err_text": "An error occurred:\n",
-                "watermark_prefix": "Contact me via Link: ",
-                "email": "https://fza3ha.github.io/",
+                "watermark_prefix": "",
+                "email": "Contact the developer",
+                "contact_url": "https://fza3ha.github.io/",
                 "help_title": "App Features",
                 "help_text": (
                     "1. Download videos in multiple qualities (auto-detected from the link).\n"
@@ -769,7 +771,7 @@ class SkyVDownloaderApp:
         """يفتح الرابط المذكور في الواجهة في المتصفح."""
         lang = self.lang_var.get()
         t = self.texts.get(lang, self.texts["عربي"])
-        url = t.get("email") or "https://fza3ha.github.io/"
+        url = t.get("contact_url") or "https://fza3ha.github.io/"
         try:
             webbrowser.open(url)
         except Exception as exc:
