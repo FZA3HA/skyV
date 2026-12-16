@@ -494,6 +494,11 @@ class SkyVDownloaderApp:
                 "err_title": "تنبيه انقطاع الإنترنت أو خطأ",
                 "no_internet_msg": "عذراً يا صاحبي، جهازك غير متصل بالإنترنت حالياً! 🔌",
                 "err_text": "حدث خطأ:\n",
+                "drm_msg": (
+                    "الموقع ده محمي بحقوق رقمية (DRM) ومش ممكن تحميل الصوت منه.\n\n"
+                    "البدائل:\n"
+                    "• دوّر على نفس الأغنية على يوتيوب أو ساوندكلاود وحط الرابط هنا.\n"
+                    "• استخدم التحميل الرسمي في تطبيق الموقع نفسه."),
                 "watermark_prefix": "",
                 "email": "تواصل مع المطور",
                 "contact_url": "https://fza3ha.github.io/",
@@ -538,6 +543,11 @@ class SkyVDownloaderApp:
                 "err_title": "Connection or Download Error",
                 "no_internet_msg": "Oops! Your device is not connected to the internet. 🔌",
                 "err_text": "An error occurred:\n",
+                "drm_msg": (
+                    "This site is protected by DRM, so its media cannot be downloaded.\n\n"
+                    "Alternatives:\n"
+                    "• Find the same track on YouTube or SoundCloud and paste that link here.\n"
+                    "• Use the site's own official download feature."),
                 "watermark_prefix": "",
                 "email": "Contact the developer",
                 "contact_url": "https://fza3ha.github.io/",
@@ -1386,7 +1396,10 @@ class SkyVDownloaderApp:
         except Exception as e:
             logging.exception("عملية فشلت")
             self.ui(self._set_status, "❌ Error!" if lang == "English" else "❌ خطأ!")
-            self.ui(messagebox.showerror, t["err_title"], f"{t['err_text']}{e}")
+            if "DRM" in str(e).upper():
+                self.ui(messagebox.showwarning, t["err_title"], t["drm_msg"])
+            else:
+                self.ui(messagebox.showerror, t["err_title"], f"{t['err_text']}{e}")
 
         finally:
             self.ui(self._enable_button)
