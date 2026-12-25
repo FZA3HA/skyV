@@ -5,7 +5,7 @@ datas = [('icon.ico', '.'), ('icon.png', '.'), ('fonts/Tajawal-Regular.ttf', 'fo
          ('fonts/Tajawal-Medium.ttf', 'fonts'), ('fonts/Tajawal-Bold.ttf', 'fonts'),
          ('fonts/Tajawal-ExtraBold.ttf', 'fonts')]
 binaries = []
-hiddenimports = ['yt_dlp_ejs', 'brotli', 'websockets', 'curl_cffi', 'mutagen', 'skyv_ui']
+hiddenimports = ['yt_dlp_ejs', 'brotli', 'websockets', 'curl_cffi', 'mutagen', 'skyv_ui', 'skyv_theme']
 tmp_ret = collect_all('yt_dlp_ejs')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('imageio_ffmpeg')
