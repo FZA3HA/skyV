@@ -36,6 +36,7 @@ import subprocess
 from difflib import SequenceMatcher
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
+import skyv_ui as sui
 
 # Must run before `import yt_dlp`: yt_dlp.utils.Popen is a subclass of
 # subprocess.Popen defined at import time. Hiding console windows prevents
@@ -128,7 +129,7 @@ class YDLLogger:
 # ---------------------------------------------------------------------------
 # 3. General helpers
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 GITHUB_REPO = "FZA3HA/skyV"
 UPDATE_ASSET = "skyV.exe"
 _GITHUB_API = "https://api.github.com/repos/" + GITHUB_REPO
@@ -205,6 +206,27 @@ def resource_path(relative_path):
     except Exception:
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
+
+
+_FONTS_LOADED = False
+
+
+def load_bundled_fonts():
+    """Register the bundled Tajawal fonts privately (no install, no C: writes)."""
+    global _FONTS_LOADED
+    if _FONTS_LOADED:
+        return
+    _FONTS_LOADED = True
+    if os.name != "nt":
+        return
+    for name in ("Tajawal-Regular.ttf", "Tajawal-Medium.ttf",
+                 "Tajawal-Bold.ttf", "Tajawal-ExtraBold.ttf"):
+        path = resource_path(os.path.join("fonts", name))
+        if os.path.exists(path):
+            try:
+                ctypes.windll.gdi32.AddFontResourceExW(path, 0x10, 0)
+            except Exception:
+                pass
 
 
 def app_data_dir():
@@ -519,6 +541,66 @@ def is_spotify_url(url):
     return bool(spotify_target(url))
 
 
+_MUSIC_HOSTS = (
+    "soundcloud.com", "bandcamp.com", "deezer.com", "music.apple.com",
+    "tidal.com", "audiomack.com", "anghami.com", "boomplay.com",
+)
+
+
+def is_music_url(url):
+    """True for links that unambiguously point at a music service."""
+    if not url:
+        return False
+    if is_spotify_url(url):
+        return True
+    try:
+        parsed = urllib.parse.urlparse(str(url).strip())
+    except Exception:
+        return False
+    host = (parsed.netloc or "").strip().lower().split("@")[-1].split(":")[0]
+    if not host:
+        return False
+    if host.startswith("music."):
+        return True
+    for domain in _MUSIC_HOSTS:
+        if host == domain or host.endswith("." + domain):
+            return True
+    return False
+
+
+def info_is_music(info):
+    """Read yt-dlp metadata and decide whether the media is a song/music."""
+    if not isinstance(info, dict):
+        return False
+    entries = info.get("entries")
+    if entries:
+        for entry in entries:
+            if entry and info_is_music(entry):
+                return True
+    extractor = str(info.get("extractor_key") or info.get("extractor") or "").lower()
+    if any(word in extractor for word in ("music", "spotify", "soundcloud", "bandcamp")):
+        return True
+    for key in ("webpage_url", "original_url", "url"):
+        value = info.get(key)
+        if isinstance(value, str) and value.startswith("http") and is_music_url(value):
+            return True
+    categories = info.get("categories") or info.get("category") or []
+    if isinstance(categories, str):
+        categories = [categories]
+    for category in categories:
+        if str(category).strip().lower() == "music":
+            return True
+    if str(info.get("genre") or "").strip().lower() == "music":
+        return True
+    for key in ("channel", "uploader", "artist"):
+        value = info.get(key)
+        if isinstance(value, str) and re.search(r"(?:^|\s)-\s*topic$", value.strip(), re.I):
+            return True
+    if info.get("track") and info.get("artist"):
+        return True
+    return False
+
+
 def _fetch_spotify_embed(kind, sid, timeout=10):
     url = f"https://open.spotify.com/embed/{kind}/{sid}"
     req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"})
@@ -712,7 +794,10 @@ class SkyVDownloaderApp:
         self.root.minsize(940, 660)
 
         # Dark "midnight + electric blue" theme
-        self.bg = "#0B1020"
+        self.bg_top = "#060C1E"
+        self.bg_mid = "#0A132C"
+        self.bg_bottom = "#040812"
+        self.bg = "#0A132C"
         self.header_bg = "#0E1529"
         self.panel = "#111A2E"
         self.card = "#17233A"
@@ -732,11 +817,16 @@ class SkyVDownloaderApp:
         self.danger_bg = "#3B1D26"
         self.trough = "#0C1426"
 
+        load_bundled_fonts()
+
         self.lang = "ar"
         self.mode = "video"
+        self._auto_mode_active = False
         self._ui_queue = queue.Queue()
         self._fetch_job = None
         self._fetch_seq = 0
+        self._fetch_url = None
+        self._pending_add = None
         self._resolutions = []
         self._tasks = {}
         self._order = []
@@ -758,12 +848,14 @@ class SkyVDownloaderApp:
         saved_settings = self._load_settings()
         if saved_settings.get("lang") in ("ar", "en"):
             self.lang = saved_settings["lang"]
+        self._open_after = bool(saved_settings.get("open_after", False))
         self._build_texts()
 
         self._setup_styles()
         self._setup_icon()
         self._create_widgets()
         self._apply_initial_geometry()
+        self._start_bg_scene()
         self._bind_events()
         self.update_ui_language()
         self._apply_theme_options()
@@ -821,6 +913,11 @@ class SkyVDownloaderApp:
                 "btn_resume": "استئناف",
                 "btn_cancel": "إلغاء",
                 "btn_remove": "إزالة",
+                "btn_open": "فتح",
+                "open_after": "فتح الملف تلقائيًا بعد التحمل",
+                "auto_audio_hint": "رابط موسيقي — سيتم اختيار صوت MP3 تلقائيًا",
+                "auto_audio_msg": "تم اكتشاف أنها أغنية — اخترنا صوت MP3 تلقائيًا",
+                "music_pending": "جاري فحص الرابط لاختيار النوع المناسب...",
                 "badge_video": "MP4",
                 "badge_best": "أفضل",
                 "badge_audio": "MP3 · 192k",
@@ -831,6 +928,8 @@ class SkyVDownloaderApp:
                 "err_no_audio": "الملف لا يحتوي على صوت",
                 "err_ffmpeg": "ffmpeg غير متاح",
                 "err_spotify_nf": "لم يُعثر على الأغنية على مصدر عام",
+                "err_open_missing": "الملف غير موجود",
+                "err_open_failed": "تعذر فتح الملف",
                 "msg_added": "تمت الإضافة إلى قائمة الانتظار",
                 "msg_url_required": "أدخل رابطًا صحيحًا يبدأ بـ http/https",
                 "msg_file_required": "اختر ملف فيديو موجودًا أولًا",
@@ -912,6 +1011,11 @@ class SkyVDownloaderApp:
                 "btn_resume": "Resume",
                 "btn_cancel": "Cancel",
                 "btn_remove": "Remove",
+                "btn_open": "Open",
+                "open_after": "Open the file automatically when done",
+                "auto_audio_hint": "Music link — MP3 audio will be selected automatically",
+                "auto_audio_msg": "Song detected — MP3 audio selected automatically",
+                "music_pending": "Checking the link to choose the right type...",
                 "badge_video": "MP4",
                 "badge_best": "Best",
                 "badge_audio": "MP3 · 192k",
@@ -922,6 +1026,8 @@ class SkyVDownloaderApp:
                 "err_no_audio": "File has no audio stream",
                 "err_ffmpeg": "ffmpeg is not available",
                 "err_spotify_nf": "Track not found on a public source",
+                "err_open_missing": "File not found",
+                "err_open_failed": "Couldn't open the file",
                 "msg_added": "Added to queue",
                 "msg_url_required": "Enter a valid http(s) link",
                 "msg_file_required": "Choose an existing video file first",
@@ -988,6 +1094,7 @@ class SkyVDownloaderApp:
             data["geometry"] = self._normal_geometry or geom
             data["zoomed"] = (state == "zoomed")
             data["lang"] = self.lang
+            data["open_after"] = bool(getattr(self, "_open_after", False))
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as exc:
@@ -1075,7 +1182,7 @@ class SkyVDownloaderApp:
                     self.root.iconbitmap(default=ico)
                 except Exception as exc_ico:
                     logging.info("iconbitmap note: %s", exc_ico)
-                self.root.after(200, lambda: self._refresh_icon(ico))
+                self.root.after(200, self._refresh_icon, ico)
             logging.info("icons | png=%s ico=%s", os.path.exists(png), os.path.exists(ico))
         except Exception as exc:
             logging.warning("icon note: %s", exc)
@@ -1158,6 +1265,30 @@ class SkyVDownloaderApp:
         self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
         self.root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
 
+    def _bg_scene_tick(self):
+        if getattr(self, "_bg_scene", None) is not None:
+            self._bg_scene.tick(time.perf_counter())
+
+    def _start_bg_scene(self):
+        try:
+            w = max(self.root.winfo_width(), 1080)
+            h = max(self.root.winfo_height(), 760)
+        except Exception:
+            w, h = 1080, 760
+        try:
+            self.bg_canvas.place(x=0, y=0, width=w, height=h)
+        except Exception:
+            pass
+        colors = {
+            "bg_top": self.bg_top,
+            "bg_mid": self.bg_mid,
+            "bg_bottom": self.bg_bottom,
+        }
+        self._bg_scene = sui.BackgroundScene(self.bg_canvas, colors)
+        self._bg_scene.draw_backdrop(w, h)
+        self._bg_scene.build()
+        self.root.after(33, self._bg_scene_tick)
+
     # ------------------------------------------------------------------
     # Widget construction
     # ------------------------------------------------------------------
@@ -1165,6 +1296,9 @@ class SkyVDownloaderApp:
         self.root.configure(bg=self.bg)
         self.root.grid_rowconfigure(1, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
+        # Background canvas for the animated aurora/3D scene.
+        self.bg_canvas = tk.Canvas(self.root, bg=self.bg, highlightthickness=0, bd=0)
+        # It is placed later in _start_bg_scene().
 
         # ---------------- Header ----------------
         header = tk.Frame(self.root, bg=self.header_bg)
@@ -1292,6 +1426,16 @@ class SkyVDownloaderApp:
             padx=12, pady=4, command=self.choose_folder)
         self.change_folder_btn.pack(side="right", padx=6, pady=5)
 
+        self.open_after_var = tk.BooleanVar(value=self._open_after)
+        self.open_after_cb = tk.Checkbutton(
+            body, variable=self.open_after_var,
+            text=self.texts[self.lang].get("open_after", ""),
+            command=lambda: self._set_open_after(),
+            bg=self.panel, fg=self.fg, selectcolor=self.card,
+            font=("Segoe UI", 9), relief="flat", bd=0, cursor="hand2",
+            highlightthickness=0)
+        self.open_after_cb.pack(anchor="w", pady=(6, 0))
+
         self.add_btn = tk.Button(
             body, font=("Segoe UI", 11, "bold"), relief="flat", bd=0, cursor="hand2",
             bg=self.accent, fg="#FFFFFF", activebackground=self.accent_hover,
@@ -1397,6 +1541,10 @@ class SkyVDownloaderApp:
                     pass
         self.form_msg_lbl.config(text=text, fg=self._form_msg_color)
 
+    def _set_open_after(self):
+        self._open_after = bool(self.open_after_var.get())
+        self._save_settings()
+
     def _style_lang_buttons(self):
         for code, btn in self.lang_btns.items():
             active = code == self.lang
@@ -1473,6 +1621,8 @@ class SkyVDownloaderApp:
         self.folder_lbl.config(text=t["folder_label"])
         self.change_folder_btn.config(text=t["change_btn"])
         self.add_btn.config(text=t["add_btn"])
+        if hasattr(self, "open_after_cb"):
+            self.open_after_cb.config(text=t["open_after"])
         self.tips_lbl.config(text=t["tips"])
         self.queue_title_lbl.config(text=t["queue_title"])
         self.empty_lbl.config(text=t["queue_empty"])
@@ -1497,6 +1647,7 @@ class SkyVDownloaderApp:
         if mode not in ("video", "audio", "convert"):
             return
         self.mode = mode
+        self._auto_mode_active = False
         if mode != "video":
             self._fetch_seq += 1
         self._style_mode_buttons()
@@ -1565,11 +1716,26 @@ class SkyVDownloaderApp:
             except Exception:
                 pass
             self._fetch_job = None
-        if self.mode != "video":
+        if self.mode != "video" and not self._auto_mode_active:
             self._fetch_seq += 1  # invalidate any in-flight quality probe
             return
         if not url.startswith(("http://", "https://")):
             self._fetch_seq += 1
+            return
+        if self._auto_mode_active and not is_music_url(url):
+            self.set_mode("video")
+            self._auto_mode_active = False
+        if is_music_url(url):
+            if self.mode != "audio":
+                self.set_mode("audio")
+                self._auto_mode_active = True
+            if is_spotify_url(url):
+                self._fetch_seq += 1
+                self._resolutions = []
+                self._apply_quality_values()
+                self.set_form_msg("spotify_hint", color=self.accent_soft)
+            else:
+                self.set_form_msg("auto_audio_hint", color=self.accent_soft)
             return
         if is_spotify_url(url):
             self._fetch_seq += 1
@@ -1580,18 +1746,20 @@ class SkyVDownloaderApp:
         self._schedule_fetch(url)
 
     def _schedule_fetch(self, url):
-        self._fetch_job = self.root.after(650, lambda: self._start_fetch(url))
+        self._fetch_job = self.root.after(650, self._start_fetch, url)
 
     def _start_fetch(self, url):
         self._fetch_job = None
         self._fetch_seq += 1
         seq = self._fetch_seq
+        self._fetch_url = url
         self.set_form_msg("fetch_loading", color=self.muted)
         threading.Thread(target=self._fetch_worker, args=(url, seq), daemon=True).start()
 
     def _fetch_worker(self, url, seq):
         heights = []
         ok = False
+        is_music = False
         try:
             opts = ydl_base_opts()
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -1605,29 +1773,49 @@ class SkyVDownloaderApp:
                 if f.get("height") and f.get("vcodec") != "none"
             }, reverse=True)
             ok = True
+            is_music = info_is_music(info)
         except Exception as e:
             logging.warning("quality fetch failed: %s", e)
-        self.ui(self._finish_fetch, seq, heights, ok)
+            is_music = False
+        self.ui(self._finish_fetch, seq, heights, ok, is_music)
 
-    def _finish_fetch(self, seq, heights, ok):
+    def _finish_fetch(self, seq, heights, ok, is_music=False):
         if seq != self._fetch_seq:
             return
+        if is_music and self.mode == "video":
+            self.set_mode("audio")
+            self._auto_mode_active = True
+            self.set_form_msg("auto_audio_hint", color=self.accent_soft)
         if ok:
             self._resolutions = heights
             if self.mode == "video":
                 self._apply_quality_values()
-            self.set_form_msg("fetch_ready", color=self.success)
+            if is_music:
+                self.set_form_msg("auto_audio_msg", color=self.accent_soft)
+            else:
+                self.set_form_msg("fetch_ready", color=self.success)
         else:
             self._resolutions = []
             if self.mode == "video":
                 self._apply_quality_values()
             self.set_form_msg("fetch_error", color=self.warning)
+        # If the user tried to add while the probe was running, add now.
+        if self._pending_add is not None:
+            pending = self._pending_add
+            self._pending_add = None
+            if pending.get("url") == self._fetch_url:
+                self.add_to_queue()
 
     # ------------------------------------------------------------------
     # Adding tasks
     # ------------------------------------------------------------------
     def add_to_queue(self):
         text = self.url_var.get().strip()
+        if (self._fetch_job is not None and text.startswith(("http://", "https://"))
+                and self._fetch_url == text):
+            self._pending_add = {"url": text}
+            self.set_form_msg("music_pending", color=self.muted)
+            return
         if self.mode == "convert":
             if not text:
                 self.set_form_msg("msg_file_required", color=self.warning)
@@ -1960,8 +2148,31 @@ class SkyVDownloaderApp:
         task.output_path = output_path
         task.elapsed_accum = elapsed
         task.meta = meta
+        if self._open_after and output_path and os.path.isfile(output_path):
+            self._open_path(output_path)
         self._repack_queue()
         self._schedule()
+
+    def _open_path(self, path):
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(path)
+            else:
+                subprocess.Popen([path], shell=True)
+        except Exception as exc:
+            logging.warning("could not open %s: %s", path, exc)
+
+    def _open_task_file(self, tid, silent=False):
+        task = self._tasks.get(tid)
+        if not task:
+            return False
+        path = task.output_path
+        if not path or not os.path.isfile(path):
+            if not silent:
+                self.set_form_msg("err_open_missing", color=self.danger)
+            return False
+        self._open_path(path)
+        return True
 
     def _on_task_paused(self, tid):
         task = self._tasks.get(tid)
@@ -2487,7 +2698,10 @@ class SkyVDownloaderApp:
             status_color = self.success
             pct_value = 100.0
             pct_text = "100%"
-            action_text = t["btn_remove"]
+            if task.output_path and os.path.isfile(task.output_path):
+                action_text = t["btn_open"]
+            else:
+                action_text = t["btn_remove"]
             cancel_visible = False
         elif state == "error":
             style = self.bar_style["error"]
@@ -2509,6 +2723,12 @@ class SkyVDownloaderApp:
         w["pct"].config(text=pct_text)
         w["bar"].config(style=style, value=pct_value)
         w["action"].config(text=action_text, state=tk.NORMAL if action_enabled else tk.DISABLED)
+        if state == "done" and task.output_path and os.path.isfile(task.output_path):
+            w["action"].config(
+                command=lambda tid=task.tid, task=task: self._open_task_file(tid))
+        else:
+            w["action"].config(
+                command=lambda tid=task.tid: self._on_task_action(tid))
         if action_visible:
             w["action"].grid()
         else:
