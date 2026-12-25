@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('icon.ico', '.')]
+datas = [('icon.ico', '.'), ('icon.png', '.')]
 binaries = []
-hiddenimports = ['yt_dlp_ejs', 'brotli', 'websockets', 'curl_cffi', 'mutagen', 'yt_dlp.extractor.spotify']
+hiddenimports = ['yt_dlp_ejs', 'brotli', 'websockets', 'curl_cffi', 'mutagen']
 tmp_ret = collect_all('yt_dlp_ejs')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('imageio_ffmpeg')

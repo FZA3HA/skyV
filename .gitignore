@@ -9,8 +9,11 @@ dist/
 old_builds/
 *.spec.bak
 
-# Logs
+# Logs & user settings
 *.log
+skyV_settings.json
+skyV_settings.json.*
+*.old
 
 # Backups
 *.bak

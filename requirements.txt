@@ -1,16 +1,15 @@
 # skyV — المتطلبات (requirements)
-# Python 3.11+ موصى به (yt-dlp أعلن إهمال Python 3.10)
+# Python 3.11 أو أحدث (مطلوب لـ yt-dlp 2026.12.12 و yt-dlp-ejs 0.9.0؛ تم البناء والاختبار على Python 3.15)
 
-# التحميل والتحويل
-yt-dlp>=2025.1.1
-yt-dlp-ejs>=2025.4.30      # حل تحديات JS الخاصة بيوتيوب
-imageio-ffmpeg>=0.6.0      # يوفر ffmpeg
-mutagen>=1.47.0            # كتابة وسوم ID3 (المغني/الألبوم/الغلاف)
+# المحرك الأساسي + الإضافات الافتراضية (requests / urllib3 / certifi / pycryptodomex ...)
+yt-dlp[default,curl-cffi]>=2026.12.12
+imageio-ffmpeg>=0.8.2      # محرك ffmpeg المضمّن
 
-# تسريع/دعم الشبكة (تُوصى به لبعض المواقع)
-brotli>=1.1.0
-websockets>=12.0
-curl_cffi>=0.7.0
+# وسوم MP3 والغلاف (ID3) + أدوات مساعدة
+mutagen>=1.48.1
+brotli>=1.2.1
+websockets>=17.4
+curl_cffi>=0.17.0
 
-# أدوات البناء (اختيارية — لبناء exe)
-pyinstaller>=6.0
+# أداة البناء (لإنشاء exe)
+pyinstaller>=6.22.3

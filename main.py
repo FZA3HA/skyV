@@ -1,5 +1,25 @@
+# -*- coding: utf-8 -*-
+"""skyV — smart media downloader & converter (Tkinter + yt-dlp).
+
+Sections
+--------
+1. Imports & Windows console suppression
+2. Logging
+3. Helpers (paths, JS runtimes, ffmpeg, media probing)
+4. Music metadata (iTunes lookup + ID3 tags)
+5. Spotify link resolution (metadata -> matching public source)
+6. Auto-update from GitHub releases
+7. Download task model
+8. Desktop application (UI + queue engine)
+9. Single-instance mutex + entry point
+"""
+
+# ---------------------------------------------------------------------------
+# 1. Imports & Windows console suppression
+# ---------------------------------------------------------------------------
 import os
 import sys
+import gc
 import queue
 import logging
 import shutil
@@ -7,26 +27,28 @@ import tempfile
 import re
 import threading
 import time
+import json
+import ctypes
+import webbrowser
+import urllib.request
+import urllib.parse
+import subprocess
+from difflib import SequenceMatcher
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
-# --- منع نوافذ CMD عند تشغيل العمليات الفرعية (deno/ffmpeg) -----------------
-# لازم هذا الإصلاح يسبق `import yt_dlp` تماماً: صنف yt_dlp.utils.Popen يُعرَّف
-# وقت الاستيراد ويُرث من subprocess.Popen — فلو عُدّل بعده ما ورث الإصلاح.
-# بدونه يفتح ويندوز نافذة "سطر أوامر" لكل عملية فرعية (deno لتحديات يوتيوب،
-# ffmpeg للتحويل) لأن الأب برنامج GUI بلا console — وهي "شاشة CMD" التي
-# يراها المستخدم. الإطار CREATE_NO_WINDOW يمنع تخصيص نافذة أصلاً.
-import subprocess
-
+# Must run before `import yt_dlp`: yt_dlp.utils.Popen is a subclass of
+# subprocess.Popen defined at import time. Hiding console windows prevents
+# flashing CMD windows for deno/ffmpeg child processes in the windowed exe.
 if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
     _BasePopen = subprocess.Popen
 
     class _NoConsolePopen(_BasePopen):
-        """Popen يمنع تخصيص نافذة CMD للعمليات الفرعية."""
+        """Popen that never allocates a console window for child processes."""
 
         def __init__(self, *args, **kwargs):
             flag = subprocess.CREATE_NO_WINDOW
-            if len(args) >= 14:      # creationflags كمعامل موضعي (نادر جداً)
+            if len(args) >= 14:  # creationflags passed positionally (rare)
                 positional = list(args)
                 positional[13] = (positional[13] or 0) | flag
                 args = tuple(positional)
@@ -38,23 +60,16 @@ if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
 
 import yt_dlp
 import imageio_ffmpeg
-import webbrowser
-import urllib.request
-import urllib.parse
-import json
-from difflib import SequenceMatcher
-import subprocess
-import ctypes
 
 try:
     ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
-except Exception as _ffmpeg_err:  # لا نريد انهيار التطبيق عند الاستيراد
+except Exception as _ffmpeg_err:  # never crash on import
     ffmpeg_path = None
     logging.warning("ffmpeg unavailable: %s", _ffmpeg_err)
 
 
 # ---------------------------------------------------------------------------
-# السجل (log) — حتى تظهر الأخطاء داخل ملف عند تشغيل الـ exe بدون console
+# 2. Logging
 # ---------------------------------------------------------------------------
 def _setup_logging():
     candidates = []
@@ -65,9 +80,7 @@ def _setup_logging():
     for folder in candidates:
         try:
             log_path = os.path.join(folder, "skyV.log")
-            # encoding="utf-8" ضروري: بدونه يستخدم FileHandler ترميز نظام الـ ANSI
-            # (cp1252) مع errors='backslashreplace' فتتحول الرسائل العربية إلى
-            # escapes غير مقروءة مثل م\u0644\u0641 بدل "ملف".
+            # encoding="utf-8" keeps Arabic log messages readable.
             logging.basicConfig(
                 filename=log_path,
                 level=logging.INFO,
@@ -89,23 +102,44 @@ LOG_PATH = _setup_logging()
 
 
 class YDLLogger:
-    """توجيه رسائل yt-dlp إلى ملف السجل بدل ضياعها في الـ console."""
+    """Route yt-dlp log output into skyV.log."""
+
+    @staticmethod
+    def _noise(msg):
+        return "Deprecated Feature: Support for Python version" in str(msg)
 
     def debug(self, msg):
-        logging.debug("%s", msg)
+        if not self._noise(msg):
+            logging.debug("%s", msg)
 
     def info(self, msg):
-        logging.info("%s", msg)
+        if not self._noise(msg):
+            logging.info("%s", msg)
 
     def warning(self, msg):
-        logging.warning("%s", msg)
+        if not self._noise(msg):
+            logging.warning("%s", msg)
 
     def error(self, msg):
-        logging.error("%s", msg)
+        if not self._noise(msg):
+            logging.error("%s", msg)
+
+
+# ---------------------------------------------------------------------------
+# 3. General helpers
+# ---------------------------------------------------------------------------
+APP_VERSION = "3.0.0"
+GITHUB_REPO = "FZA3HA/skyV"
+UPDATE_ASSET = "skyV.exe"
+_GITHUB_API = "https://api.github.com/repos/" + GITHUB_REPO
+MAX_CONCURRENT = 5
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+_SETTINGS_FILE = "skyV_settings.json"
 
 
 def _deno_candidates():
-    """مسارات شائعة لتثبيت Deno (تسهّل الاختبار وإصلاحات PATH المؤجّلة)."""
+    """Common install locations for JavaScript runtimes (late PATH updates)."""
     out = []
     local = os.environ.get("LOCALAPPDATA", "")
     pf = os.environ.get("PROGRAMFILES", "")
@@ -114,7 +148,6 @@ def _deno_candidates():
         out.append(os.path.join(local, "Microsoft", "WinGet", "Links"))
         out.append(os.path.join(local, "Deno"))
         out.append(os.path.join(local, "Programs", "deno"))
-        # WinGet يضع الحزم أحياناً داخل مجلد Packages/<id>
         packages = os.path.join(local, "Microsoft", "WinGet", "Packages")
         if os.path.isdir(packages):
             try:
@@ -131,39 +164,58 @@ def _deno_candidates():
 
 
 def build_js_runtimes():
-    """تفعيل كل محركات JavaScript المتاحة لحل تحديات يوتيوب (سبب الجودات المنخفضة).
-
-    الصيغة المطلوبة في yt-dlp: {runtime: {'path': ...}} وليس {runtime: path}.
-    """
+    """Enable available JavaScript runtimes to solve YouTube challenges."""
     found = {}
     for name in ("deno", "node", "bun", "quickjs"):
         path = shutil.which(name)
         if not path:
-            # بحث إضافي في المسارات الشائعة عند تأخر تحديث PATH
             for folder in _deno_candidates():
                 exe = os.path.join(folder, f"{name}.exe")
                 if os.path.isfile(exe):
                     path = exe
                     break
         if path:
-            found[name] = {'path': path}
+            found[name] = {"path": path}
     if not found:
-        # نترك yt-dlp يبحث في PATH بنفسه (سلوك افتراضي)
-        found['deno'] = {'path': None}
+        found["deno"] = {"path": None}
     return found
+
+
+def ydl_base_opts():
+    """Common yt-dlp options shared by quality probing, search and downloads."""
+    opts = {
+        "quiet": True,
+        "noprogress": True,
+        "no_warnings": True,
+        "cachedir": False,  # never write yt-dlp caches into the user profile
+        "js_runtimes": build_js_runtimes(),
+        "remote_components": ["ejs:github"],
+        "logger": YDLLogger(),
+        "http_headers": {"User-Agent": _UA},
+        "socket_timeout": 20,
+    }
+    if ffmpeg_path:
+        opts["ffmpeg_location"] = ffmpeg_path
+    return opts
 
 
 def resource_path(relative_path):
     try:
         base_path = sys._MEIPASS
     except Exception:
-        # استخدام مجلد الملف نفسه بدل المجلد الحالي (كان سبب ضياع الأيقونة)
         base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, relative_path)
 
 
+def app_data_dir():
+    """Directory next to the executable (portable settings, never on C:)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def probe_media(path):
-    """فحص مسارات الصوت/الفيديو والمدة باستخدام ffmpeg بدون ترميز."""
+    """Return (has_audio, has_video, duration_seconds) using ffmpeg -i."""
     try:
         proc = subprocess.run(
             [ffmpeg_path, "-hide_banner", "-i", path],
@@ -174,7 +226,6 @@ def probe_media(path):
         text = proc.stderr.decode("utf-8", "ignore")
     except Exception as exc:
         logging.warning("probe_media failed for %s: %s", path, exc)
-        # سلوك احتياطي = السلوك القديم (فيديو + صوت)
         return True, True, None
 
     has_audio = "Audio:" in text
@@ -187,7 +238,6 @@ def probe_media(path):
 
 
 def ffmpeg_error_message(stderr_bytes):
-    """استخراج رسالة خطأ مفهومة من ffmpeg بدل 'exit status 1' فقط."""
     lines = [l.strip() for l in stderr_bytes.decode("utf-8", "ignore").splitlines() if l.strip()]
     for line in reversed(lines):
         low = line.lower()
@@ -197,7 +247,7 @@ def ffmpeg_error_message(stderr_bytes):
 
 
 def resolve_final_path(ydl, info_dict, choice):
-    """المسار النهائي الحقيقي للملف بعد الدمج/التحويل (يحل مشكلة الفتح التلقائي)."""
+    """Real final media path after merging/conversion."""
     requested = info_dict.get("requested_downloads") or []
     candidate = requested[0].get("filepath") if requested else None
     if candidate and os.path.exists(candidate):
@@ -211,9 +261,41 @@ def resolve_final_path(ydl, info_dict, choice):
     return candidate or (base + (".mp3" if choice == "2" else ".mp4"))
 
 
-# ==================== التعرّف على المغني والألبوم ====================
+def fmt_clock(seconds):
+    try:
+        seconds = max(0, int(round(float(seconds))))
+    except Exception:
+        return "00:00"
+    m, s = divmod(seconds, 60)
+    h, m = divmod(m, 60)
+    return f"{h:d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
-# كلمات/وصف لا علاقة لها باسم الأغنية: [Official Video] (Lyrics) ft. ...
+
+def fmt_speed(bytes_per_second):
+    try:
+        bps = float(bytes_per_second)
+    except Exception:
+        return ""
+    if bps <= 0:
+        return ""
+    if bps >= 1024 * 1024:
+        return f"{bps / (1024 * 1024):.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return f"{bps:.0f} B/s"
+
+
+def shorten(text, limit):
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+# ---------------------------------------------------------------------------
+# 4. Music metadata (iTunes lookup + ID3 tags)
+# ---------------------------------------------------------------------------
+# Words/descriptions unrelated to the song name: [Official Video] (Lyrics) ft. ...
 _DESC_NOISE = re.compile(
     r"\s*[\(\[]\s*(official(\s*(music)?)?\s*(video|audio)|music\s*video"
     r"|lyric(\s*video)?|lyrics|visuali[sz]er|video\s*clip|clip|audio"
@@ -226,7 +308,7 @@ _SEARCH_NOISE = re.compile(
 
 
 def clean_display(s):
-    """عنوان نظيف للعرض: يزيل الاقتباسات ووصف الفيديو فقط (يبقي مثل (Live))."""
+    """Clean title for display (keeps e.g. (Live))."""
     if not s:
         return ""
     s = str(s).strip().strip('"“”«»')
@@ -235,7 +317,7 @@ def clean_display(s):
 
 
 def strip_noise(s):
-    """نص موحّد للمقارنة: صغير، بلا أقواس/ترقيم/كلمات ضوضاء."""
+    """Normalized comparison text: lowercase, no brackets/punctuation/noise."""
     if not s:
         return ""
     s = str(s).lower()
@@ -246,7 +328,7 @@ def strip_noise(s):
 
 
 def split_artist_song(title):
-    """'Luis Fonsi - Despacito' -> ('Luis Fonsi', 'Despacito')، وإلا (None, العنوان)."""
+    """'Luis Fonsi - Despacito' -> ('Luis Fonsi', 'Despacito'), else (None, title)."""
     t = clean_display(title)
     for sep in (" - ", " \u2013 ", " \u2014 "):
         if sep in t:
@@ -257,7 +339,7 @@ def split_artist_song(title):
 
 
 def search_itunes(term, limit=10, timeout=6):
-    """iTunes Search API — مجاني ومفتوح بلا مفتاح. يُفشل بأمان إلى قائمة فارغة."""
+    """iTunes Search API — free and open. Never raises."""
     if not term or not str(term).strip():
         return []
     try:
@@ -269,7 +351,7 @@ def search_itunes(term, limit=10, timeout=6):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.load(resp)
         return data.get("results") or []
-    except Exception as e:          # بلا شبكة / مهلة / أي خطأ -> نتجاهل بأمان
+    except Exception as e:
         logging.debug("iTunes lookup skipped: %s", e)
         return []
 
@@ -278,7 +360,7 @@ _ANNOT = re.compile(r"[\(\[]([^\)\]]*)[\)\]]")
 
 
 def song_core(s):
-    """اسم الأغنية بدون الأسماء المضافة (ft./feat.) — مقارنة أنظف واستعلام أدق."""
+    """Song name without featured artists — cleaner matching."""
     if not s:
         return ""
     t = clean_display(s)
@@ -289,11 +371,7 @@ def song_core(s):
 
 
 def annotation_penalty(track, song):
-    """عقوبة الإصدارات المختلفة — (Versión X) (Remix) (Live) غير مذكورة في الأغنية.
-
-    بدونها تحصل كل نسخة على نفس الدرجة (لأن الأقواس تُحذف عند المقارنة) فيفوز
-    الأول عشوائياً ويُكتب ألبوم أغنية منفردة بدل الألبوم الأصلي.
-    """
+    """Penalize unlisted versions (Remix / Live / Versión X)."""
     def words(text):
         found = set()
         for group in _ANNOT.findall(text or ""):
@@ -305,11 +383,7 @@ def annotation_penalty(track, song):
 
 
 def match_score(item, song, hint):
-    """درجة تطابق نتيجة iTunes (0..1).
-
-    المغني حارس قاطع: إن لم يطابق المغني المرجو نُرجع 0 — هذا يمنع كتابة
-    ألبوم نسخة غلاف/ريمكس على أغنية أصلية (حدث فعلياً مع Tame Impala).
-    """
+    """iTunes match score (0..1); the artist is a hard gate."""
     n_song = strip_noise(song_core(song))
     n_track = strip_noise(item.get("trackName"))
     n_hint = strip_noise(hint)
@@ -332,7 +406,7 @@ def match_score(item, song, hint):
 
 
 def itunes_best_match(song, hint, timeout=6):
-    """أفضل نتيجة تطابق موثوقة، أو None إن لم تكن متأكدة."""
+    """Best confident match, or None."""
     core = song_core(song) or song
     queries = []
     if hint and core:
@@ -356,25 +430,17 @@ def itunes_best_match(song, hint, timeout=6):
 
 
 def enrich_music_metadata(title, artist_hint=None):
-    """يستخرج (المغني + الألبوم + عنوان الأغنية + النوع + السنة).
-
-    يكتب فقط ما أُكِّد — ولا يخمّن أبداً:
-      * بلا اسم مغني معلوم => لا يبحث إطلاقاً (لأن أي ألبوم قد يكون خاطئاً).
-      * أي خطأ شبكة => يُتجاهَل وتعمل القيم الاحتياطية من العنوان/القناة.
-    """
+    """Return confirmed artist/album/title/genre/year values (never guesses)."""
     split_artist, song = split_artist_song(title)
     song_disp = song or ""
     hint = (split_artist or str(artist_hint or "")).strip() or None
 
-    # 1) من صيغة 'مغني - أغنية' في العنوان — موثوق بلا شبكة
     meta = ({"title": song_disp, "artist": split_artist, "album_artist": split_artist}
             if (split_artist and song_disp) else {})
 
-    # 2) بلا اسم مغني لا نبحث (لا نريد ألبوماً خاطئاً)
     if not hint or not strip_noise(song_disp):
         return {k: v for k, v in meta.items() if v}
 
-    # 3) بحث موثّق يعطي الألبوم والنوع والسنة
     best = itunes_best_match(song_disp, hint)
     if not best:
         return {k: v for k, v in meta.items() if v}
@@ -392,7 +458,7 @@ def enrich_music_metadata(title, artist_hint=None):
 
 
 def apply_mp3_tags(path, meta):
-    """يكتب وسوم ID3 بـ mutagen: سريع، بلا إعادة ترميز، ويحافظ على صورة الغلاف."""
+    """Write ID3 tags with mutagen (fast, keeps cover art)."""
     if not meta or not path or not str(path).lower().endswith(".mp3"):
         return False
     if not os.path.exists(path):
@@ -401,7 +467,7 @@ def apply_mp3_tags(path, meta):
         from mutagen.id3 import (ID3, ID3NoHeaderError, TIT2, TPE1, TALB,
                                  TPE2, TRCK, TCON, TDRC)
     except Exception as e:
-        logging.warning("mutagen غير متاح، لن تُكتب الوسوم: %s", e)
+        logging.warning("mutagen unavailable, tags skipped: %s", e)
         return False
 
     frames = {"title": TIT2, "artist": TPE1, "album": TALB,
@@ -419,14 +485,13 @@ def apply_mp3_tags(path, meta):
                 continue
             try:
                 tags.delall(cls.__name__)
-                # encoding=1 (UTF-16) صالح في ID3v2.3 و v2.4 ويدعم العربية
                 tags.add(cls(encoding=1, text=[str(value)]))
                 written.append(f"{key}={value}")
             except Exception as e:
-                logging.debug("تعذّر كتابة الوسم %s: %s", key, e)
+                logging.debug("tag %s failed: %s", key, e)
         if not written:
             return False
-        tags.save(path)          # لا يمسّ تدفّق الصوت ولا إطار الغلاف APIC
+        tags.save(path)
         logging.info("metadata written: %s", "; ".join(written))
         return True
     except Exception as e:
@@ -434,1038 +499,63 @@ def apply_mp3_tags(path, meta):
         return False
 
 
-class SkyVDownloaderApp:
-    def __init__(self, root):
-        self.root = root
-        self.root.title("skyV")
-        self.root.geometry("640x800")
-        self.root.resizable(True, True)
-        self.root.minsize(580, 720)
-
-        # طابور آمن لإجراء عمليات الواجهة من الـ threads على الـ main thread فقط
-        self._ui_queue = queue.Queue()
-        self._fetch_job = None
-        self._fetch_seq = 0
-        self._resolutions = []
-        # إلغاء التحميل: Event يتشاركه الـ main thread مع thread التنزيل
-        self._cancel_event = threading.Event()
-        self._ffmpeg_proc = None
-
-        try:
-            icon_path = resource_path("icon.ico")
-            if os.path.exists(icon_path):
-                myappid = 'fza3ha.skyv.desktop.utility.1.0'
-                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
-                self.root.iconbitmap(icon_path)
-                self.root.after(200, lambda: self.refresh_window_icon(icon_path))
-        except Exception as e:
-            logging.info("icon note: %s", e)
-
-        self.last_url = ""
-
-        self.texts = {
-            "عربي": {
-                "title": "skyV",
-                "subtitle": "نظام ذكي لتحميل وتحويل الوسائط الرقمية",
-                "lang_label": "اللغة:",
-                "url_label": "رابط الفيديو / الأغنية (من الإنترنت):",
-                "local_label": "اختر ملف الفيديو لاستخراج الصوت:",
-                "browse_btn": "تصفح 📁",
-                "paste_btn": "لصق 📋",
-                "type_label": "اختر نوع العملية:",
-                "opt1": "فيديو",
-                "opt2": "صوت",
-                "opt3": "تحويل فيديو إلى صوت",
-                "quality_label": "اختر جودة الفيديو:",
-                "download_btn": "ابدأ التنزيل",
-                "cancel_btn": "إلغاء التحميل ✖",
-                "status_wait": "في انتظار الرابط أو الملف...",
-                "status_cancelled": "✖ تم إلغاء التحميل.",
-                "cancel_title": "تأكيد الإلغاء",
-                "cancel_ask": "هل تريد إلغاء التحميل الجاري؟",
-                "folder_title": "اختر مجلد الحفظ",
-                "msg_no_url": "الرجاء وضع الرابط أو اختيار الملف أولاً!",
-                "msg_clipboard": "الحافظة فارغة!",
-                "msg_success": "تمت العملية بنجاح",
-                "fetch_loading": "🔍 جاري اكتشاف كل الجودات المتاحة...",
-                "fetch_ready": "✨ تم فحص الرابط وإظهار الجودات!",
-                "fetch_error": "⚠️ تعذّر جلب الجودات — تحقق من الرابط أو الاتصال",
-                "check_conn": "🔍 جاري التحقق من الاتصال بالإنترنت...",
-                "err_title": "تنبيه انقطاع الإنترنت أو خطأ",
-                "no_internet_msg": "عذراً يا صاحبي، جهازك غير متصل بالإنترنت حالياً! 🔌",
-                "err_text": "حدث خطأ:\n",
-                "drm_msg": (
-                    "الموقع ده محمي بحقوق رقمية (DRM) ومش ممكن تحميل الصوت منه.\n\n"
-                    "البدائل:\n"
-                    "• دوّر على نفس الأغنية على يوتيوب أو ساوندكلاود وحط الرابط هنا.\n"
-                    "• استخدم التحميل الرسمي في تطبيق الموقع نفسه."),
-                "watermark_prefix": "",
-                "email": "تواصل مع المطور",
-                "contact_url": "https://fza3ha.github.io/",
-                "help_title": "مميزات التطبيق",
-                "help_text": (
-                    "1. تحميل الفيديو بجودات متعددة (تُكتشف تلقائياً من الرابط).\n"
-                    "2. تحميل الصوت MP3 مع دمج صورة الأغنية (الغلاف) تلقائياً.\n"
-                    "3. تحويل ملف فيديو محلي إلى MP3 مع الغلاف والوقت كاملاً.\n"
-                    "4. التعرّف التلقائي على اسم المغني والألبوم وكتابتهما في الوسوم.\n"
-                    "5. واجهة داكنة + لغتين (عربي / English).\n"
-                    "6. تسجيل الأخطاء في ملف skyV.log لسهولة التتبع.\n"
-                    "7. يفتح نافذة واحدة فقط — لو حاولت تفتحه تاني يرجّعك للأولى."
-                )
-            },
-            "English": {
-                "title": "skyV",
-                "subtitle": "Smart Media Downloader & Converter System",
-                "lang_label": "Lang:",
-                "url_label": "Video / Audio Link (from Internet):",
-                "local_label": "Select local video file for audio extraction:",
-                "browse_btn": "Browse 📁",
-                "paste_btn": "Paste 📋",
-                "type_label": "Select Operation Type:",
-                "opt1": "Video",
-                "opt2": "Audio",
-                "opt3": "Convert Video to Audio",
-                "quality_label": "Select Video Quality:",
-                "download_btn": "Start Download",
-                "cancel_btn": "Cancel Download ✖",
-                "status_wait": "Waiting for URL or file...",
-                "status_cancelled": "✖ Download cancelled.",
-                "cancel_title": "Confirm Cancel",
-                "cancel_ask": "Do you want to cancel the running download?",
-                "folder_title": "Select Save Directory",
-                "msg_no_url": "Please provide a URL or select a file first!",
-                "msg_clipboard": "Clipboard is empty!",
-                "msg_success": "Operation completed successfully",
-                "fetch_loading": "🔍 Discovering all available qualities...",
-                "fetch_ready": "✨ All qualities fetched successfully!",
-                "fetch_error": "⚠️ Could not fetch qualities — check the URL or connection",
-                "check_conn": "🔍 Checking internet connection...",
-                "err_title": "Connection or Download Error",
-                "no_internet_msg": "Oops! Your device is not connected to the internet. 🔌",
-                "err_text": "An error occurred:\n",
-                "drm_msg": (
-                    "This site is protected by DRM, so its media cannot be downloaded.\n\n"
-                    "Alternatives:\n"
-                    "• Find the same track on YouTube or SoundCloud and paste that link here.\n"
-                    "• Use the site's own official download feature."),
-                "watermark_prefix": "",
-                "email": "Contact the developer",
-                "contact_url": "https://fza3ha.github.io/",
-                "help_title": "App Features",
-                "help_text": (
-                    "1. Download videos in multiple qualities (auto-detected from the link).\n"
-                    "2. Download audio as MP3 with embedded cover art.\n"
-                    "3. Convert local video files to MP3 (full length + cover).\n"
-                    "4. Auto-detect artist and album, embedded into the MP3 tags.\n"
-                    "5. Dark UI + 3 languages (Arabic / Egyptian / English).\n"
-                    "6. Errors are logged to skyV.log for easy debugging.\n"
-                    "7. Opens only one window — relaunching focuses the existing one."
-                )
-            }
-        }
-
-        self.create_widgets()
-        self.apply_theme()
-        self.root.after(40, self._poll_ui_queue)
-        self.update_ui_language()
-
-    # ------------------------------------------------------------------
-    # تنسيق آمن للـ threads: كل ما يمس الواجهة يمر عبر الطابور
-    # ------------------------------------------------------------------
-    def ui(self, fn, *args):
-        self._ui_queue.put((fn, args))
-
-    def _poll_ui_queue(self):
-        try:
-            while True:
-                fn, args = self._ui_queue.get_nowait()
-                try:
-                    fn(*args)
-                except Exception:
-                    logging.exception("UI callback failed: %r", fn)
-        except queue.Empty:
-            pass
-        self.root.after(40, self._poll_ui_queue)
-
-    def _set_status(self, text):
-        self.status_label.config(text=text)
-
-    def _enable_button(self):
-        self.download_btn.config(state=tk.NORMAL)
-        self.cancel_btn.config(state=tk.DISABLED)
-
-    def cancel_operation(self):
-        """إلغاء التحميل الجاري: يوقف yt-dlp ويقتل عملية ffmpeg إن وجدت."""
-        lang = self.lang_var.get()
-        t = self.texts.get(lang, self.texts["عربي"])
-
-        if not messagebox.askyesno(t["cancel_title"], t["cancel_ask"]):
-            return
-
-        self._cancel_event.set()
-        self.cancel_btn.config(state=tk.DISABLED)
-        self._set_status(t["status_cancelled"])
-
-        proc = self._ffmpeg_proc
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-            except Exception as exc:
-                logging.warning("تعذر إنهاء ffmpeg: %s", exc)
-
-    def refresh_window_icon(self, icon_path):
-        try:
-            self.root.iconbitmap(icon_path)
-        except Exception:
-            pass
-
-    def check_internet_connection(self):
-        try:
-            urllib.request.urlopen('https://www.google.com', timeout=3)
-            return True
-        except Exception:
-            return False
-
-    def create_widgets(self):
-        self.settings_frame = tk.Frame(self.root, padx=15, pady=8)
-        self.settings_frame.pack(fill="x", padx=20, pady=(10, 4))
-
-        self.lang_label_widget = tk.Label(self.settings_frame, font=("Segoe UI", 10, "bold"))
-        self.lang_label_widget.pack(side=tk.LEFT)
-
-        self.lang_var = tk.StringVar(value="عربي")
-        self.lang_combo = ttk.Combobox(
-            self.settings_frame,
-            textvariable=self.lang_var,
-            values=["عربي", "English"],
-            state="readonly",
-            width=9,
-            font=("Segoe UI", 10)
-        )
-        self.lang_combo.pack(side=tk.LEFT, padx=(8, 15))
-        self.lang_combo.bind("<<ComboboxSelected>>", lambda e: self.update_ui_language())
-
-        self.help_btn = tk.Button(
-            self.settings_frame,
-            text=" ❓ ",
-            font=("Segoe UI", 10, "bold"),
-            relief="flat",
-            cursor="hand2",
-            command=self.show_help_dialog
-        )
-        self.help_btn.pack(side=tk.RIGHT)
-
-        self.title_label = tk.Label(self.root, font=("Segoe UI", 20, "bold"))
-        self.title_label.pack(pady=(4, 2))
-
-        self.subtitle_label = tk.Label(self.root, font=("Segoe UI", 9, "italic"))
-        self.subtitle_label.pack(pady=(0, 6))
-
-        self.url_frame = tk.Frame(self.root, padx=15, pady=8)
-        self.url_frame.pack(fill="x", padx=20, pady=4)
-        self.bind_hover_effects(self.url_frame)
-
-        self.url_title_lbl = tk.Label(self.url_frame, font=("Segoe UI", 10, "bold"))
-        self.url_title_lbl.pack(anchor="w", pady=(0, 4))
-
-        input_box_frame = tk.Frame(self.url_frame)
-        input_box_frame.pack(fill="x")
-        self.input_box_frame = input_box_frame
-
-        self.url_var = tk.StringVar()
-        self.url_var.trace_add("write", self.on_url_change)
-
-        self.url_entry = tk.Entry(
-            input_box_frame,
-            textvariable=self.url_var,
-            font=("Segoe UI", 10),
-            insertbackground="white",
-            relief="flat"
-        )
-        self.url_entry.pack(side=tk.LEFT, fill="x", expand=True, ipady=5, padx=(0, 8))
-        self.url_entry.bind("<Control-v>", self.paste_from_keyboard)
-        self.url_entry.bind("<Control-V>", self.paste_from_keyboard)
-
-        self.action_btn = tk.Button(
-            input_box_frame,
-            font=("Segoe UI", 10, "bold"),
-            relief="flat",
-            cursor="hand2",
-            command=self.perform_input_action
-        )
-        self.action_btn.pack(side=tk.RIGHT, ipadx=10, ipady=3)
-
-        self.type_frame = tk.Frame(self.root, padx=15, pady=8)
-        self.type_frame.pack(fill="x", padx=20, pady=4)
-        self.bind_hover_effects(self.type_frame)
-
-        self.type_title_lbl = tk.Label(self.type_frame, font=("Segoe UI", 10, "bold"))
-        self.type_title_lbl.pack(anchor="w", pady=(0, 4))
-
-        self.download_type = tk.StringVar(value="1")
-        self.rb_buttons = []
-
-        for val in ["1", "2", "3"]:
-            rb = tk.Radiobutton(
-                self.type_frame,
-                variable=self.download_type,
-                value=val,
-                font=("Segoe UI", 10, "bold"),
-                cursor="hand2",
-                command=self.on_type_change
-            )
-            rb.pack(anchor="w", pady=2)
-            self.rb_buttons.append(rb)
-
-        self.quality_frame = tk.Frame(self.root, padx=15, pady=8)
-        self.quality_frame.pack(fill="x", padx=20, pady=4)
-        self.bind_hover_effects(self.quality_frame)
-
-        self.quality_lbl = tk.Label(self.quality_frame, font=("Segoe UI", 10, "bold"))
-        self.quality_lbl.pack(side=tk.LEFT)
-
-        self.quality_combo = ttk.Combobox(
-            self.quality_frame,
-            state="readonly",
-            width=18,
-            font=("Segoe UI", 10)
-        )
-        self.quality_combo.pack(side=tk.RIGHT)
-
-        self.download_btn = tk.Button(
-            self.root,
-            font=("Segoe UI", 11, "bold"),
-            relief="flat",
-            cursor="hand2",
-            command=self.start_process_thread
-        )
-        self.download_btn.pack(fill="x", padx=20, pady=(10, 5), ipady=7)
-
-        self.cancel_btn = tk.Button(
-            self.root,
-            font=("Segoe UI", 10, "bold"),
-            relief="flat",
-            cursor="hand2",
-            state=tk.DISABLED,
-            command=self.cancel_operation
-        )
-        self.cancel_btn.pack(fill="x", padx=20, pady=(0, 10), ipady=4)
-
-        self.status_label = tk.Label(
-            self.root,
-            font=("Segoe UI", 9, "italic")
-        )
-        self.status_label.pack(pady=2)
-
-        self.watermark_container = tk.Frame(self.root)
-        self.watermark_container.pack(side=tk.BOTTOM, pady=6)
-
-        self.watermark_text_lbl = tk.Label(self.watermark_container, font=("Segoe UI", 8, "bold"))
-        self.watermark_text_lbl.pack(anchor="center")
-
-        email_frame = tk.Frame(self.root)
-        email_frame.pack(side=tk.BOTTOM, pady=(0, 8))
-        self.email_frame = email_frame
-
-        self.watermark_email_lbl = tk.Label(email_frame, font=("Segoe UI", 8, "bold underline"),
-                                            cursor="hand2")
-        self.watermark_email_lbl.pack(side=tk.LEFT, padx=5)
-        self.watermark_email_lbl.bind("<Button-1>", lambda e: self.open_contact_link())
-
-    def show_help_dialog(self):
-        lang = self.lang_var.get()
-        t = self.texts.get(lang, self.texts["عربي"])
-        messagebox.showinfo(t["help_title"], t["help_text"])
-
-    def open_contact_link(self):
-        """يفتح الرابط المذكور في الواجهة في المتصفح."""
-        lang = self.lang_var.get()
-        t = self.texts.get(lang, self.texts["عربي"])
-        url = t.get("contact_url") or "https://fza3ha.github.io/"
-        try:
-            webbrowser.open(url)
-        except Exception as exc:
-            logging.warning("تعذر فتح الرابط: %s", exc)
-
-    def _default_quality_label(self, lang):
-        return "Best Available" if lang == "English" else "أعلى جودة متاحة"
-
-    def _apply_quality_values(self, lang):
-        """إعادة بناء قيم القائمة من الجودات المخزّنة (بدون طلب شبكة جديد)."""
-        choice = self.download_type.get()
-
-        if choice == "3":
-            label = "Extract MP3" if lang == "English" else "استخراج الصوت"
-            self.quality_combo.config(state="disabled", values=[label])
-            self.quality_combo.current(0)
-            return label
-
-        if choice == "2":
-            label = "Best Audio (MP3)" if lang == "English" else "أعلى جودة صوت (MP3)"
-            self.quality_combo.config(state="disabled", values=[label])
-            self.quality_combo.current(0)
-            return label
-
-        self.quality_combo.config(state="readonly")
-        default_q = self._default_quality_label(lang)
-        # "أعلى جودة" أول الاختيارات ومحدّدة دائماً
-        values = [default_q] + [f"{h}p" for h in self._resolutions]
-        self.quality_combo.config(values=values)
-        self.quality_combo.current(0)
-        return default_q
-
-    def on_type_change(self, refetch=True):
-        choice = self.download_type.get()
-        lang = self.lang_var.get()
-        t = self.texts.get(lang, self.texts["عربي"])
-
-        if choice == "3":
-            self.url_title_lbl.config(text=t["local_label"])
-            self.action_btn.config(text=t["browse_btn"])
-            self._apply_quality_values(lang)
-            if not self.url_entry.get().startswith("http"):
-                self.status_label.config(text=t["status_wait"])
-        else:
-            self.url_title_lbl.config(text=t["url_label"])
-            self.action_btn.config(text=t["paste_btn"])
-            self._apply_quality_values(lang)
-            if choice == "1" and refetch:
-                url = self.url_var.get().strip()
-                if url.startswith("http://") or url.startswith("https://"):
-                    self.last_url = url
-                    self.start_fetch(url)
-
-    def perform_input_action(self):
-        choice = self.download_type.get()
-        lang = self.lang_var.get()
-        t = self.texts.get(lang, self.texts["عربي"])
-
-        if choice == "3":
-            file_path = filedialog.askopenfilename(
-                title="اختر ملف فيديو" if lang != "English" else "Select video file",
-                filetypes=[("Video Files", "*.mp4 *.mkv *.avi *.mov *.webm"), ("All Files", "*.*")]
-            )
-            if file_path:
-                self.url_entry.delete(0, tk.END)
-                self.url_entry.insert(0, file_path)
-                self.status_label.config(
-                    text="✨ تم اختيار الملف المحلي بنجاح!" if lang != "English" else "✨ Local file selected successfully!")
-        else:
-            try:
-                clipboard_text = self.root.clipboard_get()
-                self.url_entry.delete(0, tk.END)
-                self.url_entry.insert(0, clipboard_text)
-            except Exception:
-                messagebox.showwarning(t["err_title"], t["msg_clipboard"])
-
-    def apply_theme(self):
-        self.bg_color = "#121212"
-        self.card_color = "#1e1e1e"
-        self.card_hover = "#2c2c2c"
-        self.accent_color = "#f39c12"
-        self.fg_color = "#ffffff"
-        self.entry_bg = "#2a2a2a"
-        self.entry_fg = "#ffffff"
-        self.sub_fg = "#aaaaaa"
-        self.btn_bg = "#27ae60"
-        self.btn_fg = "#ffffff"
-        self.btn_hover = "#2ecc71"
-        self.action_bg = "#f39c12"
-        self.action_fg = "#121212"
-        self.action_hover = "#f1c40f"
-        self.help_bg = "#34495e"
-        self.help_hover = "#4e6d8c"
-        self.cancel_bg = "#c0392b"
-        self.cancel_fg = "#ffffff"
-        self.cancel_hover = "#e74c3c"
-        self.watermark_color = "#888888"
-        self.link_color = "#3498db"
-
-        self.root.configure(bg=self.bg_color)
-        self.settings_frame.config(bg=self.bg_color)
-        self.lang_label_widget.config(bg=self.bg_color, fg=self.fg_color)
-
-        self.help_btn.config(bg=self.help_bg, fg=self.fg_color)
-        self.add_button_hover(self.help_btn, self.help_bg, self.help_hover)
-
-        self.title_label.config(bg=self.bg_color, fg=self.accent_color)
-        self.subtitle_label.config(bg=self.bg_color, fg=self.sub_fg)
-        self.status_label.config(bg=self.bg_color, fg=self.sub_fg)
-
-        self.watermark_container.config(bg=self.bg_color)
-        self.watermark_text_lbl.config(bg=self.bg_color, fg=self.watermark_color)
-        self.email_frame.config(bg=self.bg_color)
-        self.watermark_email_lbl.config(bg=self.bg_color, fg=self.link_color)
-
-        for frame in [self.url_frame, self.type_frame, self.quality_frame]:
-            frame.config(bg=self.card_color)
-
-        self.url_title_lbl.config(bg=self.card_color, fg=self.fg_color)
-        self.input_box_frame.config(bg=self.card_color)
-        self.url_entry.config(bg=self.entry_bg, fg=self.entry_fg)
-        self.action_btn.config(bg=self.action_bg, fg=self.action_fg)
-        self.add_button_hover(self.action_btn, self.action_bg, self.action_hover)
-
-        self.type_title_lbl.config(bg=self.card_color, fg=self.fg_color)
-        for rb in self.rb_buttons:
-            rb.config(bg=self.card_color, fg=self.fg_color, activebackground=self.card_color,
-                      activeforeground=self.accent_color, selectcolor=self.entry_bg)
-
-        self.quality_lbl.config(bg=self.card_color, fg=self.fg_color)
-        self.download_btn.config(bg=self.btn_bg, fg=self.btn_fg)
-        self.add_button_hover(self.download_btn, self.btn_bg, self.btn_hover)
-        self.cancel_btn.config(bg=self.cancel_bg, fg=self.cancel_fg,
-                               disabledforeground="#f2b8b2")
-        self.add_button_hover(self.cancel_btn, self.cancel_bg, self.cancel_hover)
-
-        # دمج قوائم الاختيار مع الثيم الداكن (كانت تظهر فاتحة اللون)
-        try:
-            style = ttk.Style(self.root)
-            try:
-                style.theme_use("clam")
-            except Exception:
-                pass
-            style.configure(
-                "Dark.TCombobox",
-                fieldbackground=self.entry_bg,
-                background=self.card_color,
-                foreground=self.entry_fg,
-                arrowcolor=self.fg_color,
-                bordercolor=self.card_color,
-                lightcolor=self.card_color,
-                darkcolor=self.card_color,
-                selectbackground=self.entry_bg,
-                selectforeground=self.entry_fg,
-                padding=4,
-            )
-            # بدون map بيبقى الحقل أبيض بعد الاختيار أو عند التركيز
-            style.map(
-                "Dark.TCombobox",
-                fieldbackground=[("readonly", self.entry_bg), ("disabled", self.entry_bg)],
-                foreground=[("readonly", self.entry_fg), ("disabled", self.entry_fg)],
-                selectbackground=[("readonly", self.entry_bg), ("!readonly", self.entry_bg)],
-                selectforeground=[("readonly", self.entry_fg), ("!readonly", self.entry_fg)],
-                background=[("readonly", self.card_color), ("active", self.card_hover)],
-                arrowcolor=[("readonly", self.fg_color), ("disabled", self.sub_fg)],
-            )
-            # قائمة الاختيارات المنسدلة
-            self.root.option_add("*TCombobox*Listbox.background", self.entry_bg)
-            self.root.option_add("*TCombobox*Listbox.foreground", self.entry_fg)
-            self.root.option_add("*TCombobox*Listbox.selectBackground", self.action_bg)
-            self.root.option_add("*TCombobox*Listbox.selectForeground", self.action_fg)
-            self.root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
-            self.quality_combo.configure(style="Dark.TCombobox")
-            self.lang_combo.configure(style="Dark.TCombobox")
-        except Exception as exc:
-            logging.info("combobox style note: %s", exc)
-
-    def update_ui_language(self):
-        lang = self.lang_var.get()
-        t = self.texts.get(lang, self.texts["عربي"])
-
-        self.lang_label_widget.config(text=t["lang_label"])
-        self.title_label.config(text=t["title"])
-        self.subtitle_label.config(text=t["subtitle"])
-
-        self.type_title_lbl.config(text=t["type_label"])
-        self.rb_buttons[0].config(text=t["opt1"])
-        self.rb_buttons[1].config(text=t["opt2"])
-        self.rb_buttons[2].config(text=t["opt3"])
-
-        self.quality_lbl.config(text=t["quality_label"])
-        self.download_btn.config(text=t["download_btn"])
-        self.cancel_btn.config(text=t["cancel_btn"])
-
-        self.watermark_text_lbl.config(text=t["watermark_prefix"])
-        self.watermark_email_lbl.config(text=t["email"])
-
-        # بدون refetch: تغيير اللغة لا يستدعي طلب شبكة جديد
-        self.on_type_change(refetch=False)
-
-        if not self.url_entry.get():
-            self.status_label.config(text=t["status_wait"])
-
-    def add_button_hover(self, btn, normal_color, hover_color):
-        def on_enter(e): btn.config(bg=hover_color)
-
-        def on_leave(e): btn.config(bg=normal_color)
-
-        btn.unbind("<Enter>")
-        btn.unbind("<Leave>")
-        btn.bind("<Enter>", on_enter)
-        btn.bind("<Leave>", on_leave)
-
-    def bind_hover_effects(self, widget):
-        def on_enter(e):
-            widget.config(bg=self.card_hover)
-            for child in widget.winfo_children():
-                try:
-                    child.config(bg=self.card_hover)
-                except Exception:
-                    pass
-
-        def on_leave(e):
-            widget.config(bg=self.card_color)
-            for child in widget.winfo_children():
-                try:
-                    child.config(bg=self.card_color)
-                except Exception:
-                    pass
-
-        widget.unbind("<Enter>")
-        widget.unbind("<Leave>")
-        widget.bind("<Enter>", on_enter)
-        widget.bind("<Leave>", on_leave)
-
-    def paste_from_keyboard(self, event):
-        if self.download_type.get() == "3":
-            # نترك اللصق الأصلي يعمل لمسار الملف المحلي
-            return None
-        self.perform_input_action()
-        return "break"
-
-    def on_url_change(self, *args):
-        if self.download_type.get() != "1":
-            return
-        url = self.url_var.get().strip()
-        if not (url.startswith("http://") or url.startswith("https://")):
-            # إعادة التعيين تسمح بإعادة لصق نفس الرابط لاحقاً
-            self.last_url = ""
-            # إلغاء أي جلب مجدول لرابط لم يعد موجوداً
-            if self._fetch_job is not None:
-                try:
-                    self.root.after_cancel(self._fetch_job)
-                except Exception:
-                    pass
-                self._fetch_job = None
-            return
-        if url == self.last_url:
-            return
-        self.last_url = url
-        # تأجيل (debounce) لمنع فتح thread جديد مع كل حرف + بدون فحص شبكة يجمد الواجهة
-        if self._fetch_job is not None:
-            try:
-                self.root.after_cancel(self._fetch_job)
-            except Exception:
-                pass
-        self._fetch_job = self.root.after(600, lambda: self._start_fetch_job(url))
-
-    def _start_fetch_job(self, url):
-        self._fetch_job = None
-        self.start_fetch(url)
-
-    def start_fetch(self, url):
-        self._fetch_seq += 1
-        lang = self.lang_var.get()
-        threading.Thread(
-            target=self.fetch_qualities_auto,
-            args=(url, lang, self._fetch_seq),
-            daemon=True,
-        ).start()
-
-    def fetch_qualities_auto(self, url, lang="عربي", seq=0):
-        # ملاحظة: lang يجب أن يُمرَّر من الـ main thread — لا نقرأ lang_var هنا
-        # لأن هذه الدالة تعمل داخل thread (و Tk غير آمن من threads).
-        t = self.texts.get(lang, self.texts["عربي"])
-        self.ui(self._set_status, t["fetch_loading"])
-        try:
-            if ffmpeg_path:
-                ydl_opts = {
-                    'quiet': True,
-                    'noprogress': True,
-                    'ffmpeg_location': ffmpeg_path,
-                    'js_runtimes': build_js_runtimes(),
-                    'remote_components': ['ejs:github'],
-                    'logger': YDLLogger(),
-                    'http_headers': {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'}
-                }
-            else:
-                ydl_opts = {
-                    'quiet': True,
-                    'noprogress': True,
-                    'js_runtimes': build_js_runtimes(),
-                    'remote_components': ['ejs:github'],
-                    'logger': YDLLogger(),
-                }
-
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-
-            if 'entries' in info:
-                entries = [e for e in (info.get('entries') or []) if e]
-                first = entries[0] if entries else {}
-            else:
-                first = info or {}
-            formats = first.get('formats') or []
-
-            heights = {
-                f.get('height')
-                for f in formats
-                if f.get('height') and f.get('vcodec') != 'none'
-            }
-            resolutions = sorted(heights, reverse=True)
-
-            if seq and seq != self._fetch_seq:
-                return  # طلب قديم، تم تجاوزه
-
-            self._resolutions = resolutions
-            self.ui(self._finish_fetch, lang, True, seq)
-        except Exception as e:
-            logging.error("خطأ جلب الجودات: %s", e)
-            if seq and seq != self._fetch_seq:
-                return
-            self._resolutions = []
-            self.ui(self._finish_fetch, lang, False, seq)
-
-    def _finish_fetch(self, lang, ok, seq=0):
-        if seq and seq != self._fetch_seq:
-            return
-        t = self.texts.get(lang, self.texts["عربي"])
-        if self.download_type.get() == "1":
-            self._apply_quality_values(lang)
-            self._set_status(t["fetch_ready"] if ok else t["fetch_error"])
-
-    def update_quality_combobox(self, values):
-        # يُستدعى من الاختبارات/الاستخدام الخارجي — يحول القيم إلى ارتفاعات
-        try:
-            self._resolutions = sorted(
-                {int(str(v).replace('p', '')) for v in values if str(v).replace('p', '').isdigit()},
-                reverse=True,
-            )
-        except Exception:
-            self._resolutions = []
-        if self.download_type.get() == "1":
-            self._apply_quality_values(self.lang_var.get())
-
-    # ------------------------------------------------------------------
-    # بدء العملية: التحقق والحوارات كلها على الـ main thread
-    # ------------------------------------------------------------------
-    def start_process_thread(self, event=None):
-        lang = self.lang_var.get()
-        t = self.texts.get(lang, self.texts["عربي"])
-        input_val = self.url_entry.get().strip()
-        choice = self.download_type.get()
-        quality = self.quality_combo.get()
-
-        if not input_val:
-            messagebox.showwarning(t["err_title"], t["msg_no_url"])
-            return
-
-        if ffmpeg_path is None:
-            messagebox.showerror(t["err_title"], f"{t['err_text']}ffmpeg not found (imageio-ffmpeg)")
-            return
-
-        needs_net = choice in ("1", "2") or input_val.startswith("http")
-        self._cancel_event.clear()
-        self.download_btn.config(state=tk.DISABLED)
-        self.cancel_btn.config(state=tk.NORMAL)
-        self.status_label.config(text=t["check_conn"])
-        threading.Thread(
-            target=self._precheck_worker,
-            args=(input_val, choice, lang, quality, needs_net, t),
-            daemon=True,
-        ).start()
-
-    def _precheck_worker(self, input_val, choice, lang, quality, needs_net, t):
-        if self._cancel_event.is_set():
-            return
-        if needs_net and not self.check_internet_connection():
-            self.ui(messagebox.showerror, t["err_title"], t["no_internet_msg"])
-            self.ui(self._set_status, "❌ No Internet!" if lang == "English" else "❌ النت فاصل!")
-            self.ui(self._enable_button)
-            return
-        self.ui(self._choose_folder_and_start, input_val, choice, lang, quality, t)
-
-    def _choose_folder_and_start(self, input_val, choice, lang, quality, t):
-        """يعمل على الـ main thread فقط (filedialog لا يُستدعى من thread)."""
-        download_folder = filedialog.askdirectory(title=t["folder_title"])
-        if not download_folder or self._cancel_event.is_set():
-            self._set_status(t["status_wait"])
-            self._enable_button()
-            return
-        threading.Thread(
-            target=self.process_execution,
-            args=(input_val, choice, lang, quality, download_folder, t),
-            daemon=True,
-        ).start()
-
-    def process_execution(self, input_val, choice, lang, quality, download_folder, t):
-        start_time = time.time()
-        output_file_path = None
-        music_meta = None          # المغني/الألبوم بعد التعرّف عليهم (تُعرض مع رسالة النجاح)
-
-        try:
-            common_ydl_opts = {
-                'ffmpeg_location': ffmpeg_path,
-                # ملاحظة مهمة: لا نضع player_client=['android','web'] هنا —
-                # هذا القيد يُسقط صيغ 1080p/720p (تجربة SABR الخاصة بيوتيوب)
-                # ويجبر التطبيق على تنزيل 360p فقط رغم اختيار المستخدم لجودة أعلى.
-                'js_runtimes': build_js_runtimes(),
-                'remote_components': ['ejs:github'],
-                'logger': YDLLogger(),
-                'http_headers': {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'}
-            }
-
-            if choice in ("1", "2"):
-                selected_res_str = (quality
-                                    .replace('p', '')
-                                    .replace('أعلى جودة متاحة', '')
-                                    .replace('Best Available', '')
-                                    .strip())
-
-                def my_hook(d):
-                    # زر الإلغاء: نرمي استثناء yt-dlp المخصص لوقف التنزيل cooperatively
-                    if self._cancel_event.is_set():
-                        raise yt_dlp.utils.DownloadCancelled("cancelled by user")
-                    if d.get('status') == 'downloading':
-                        elapsed = time.time() - start_time
-                        mins, secs = divmod(int(elapsed), 60)
-                        time_str = f"{mins:02d}:{secs:02d}"
-                        downloaded = d.get('downloaded_bytes', 0) or 0
-                        total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
-                        if total > 0:
-                            percent = (downloaded / total) * 100
-                            text = (f"🔥 {percent:.1f}% | Time: {time_str}" if lang == "English"
-                                    else f"🔥 التحميل: {percent:.1f}% | الوقت: {time_str}")
-                        else:
-                            text = (f"🔥 Downloading... | Time: {time_str}" if lang == "English"
-                                    else f"🔥 جاري التحميل... | الوقت: {time_str}")
-                        self.ui(self._set_status, text)
-
-                out_pattern = os.path.join(download_folder, '%(title)s.%(ext)s')
-
-                if choice == "2":
-                    dl_opts = {
-                        **common_ydl_opts,
-                        'format': 'bestaudio/best',
-                        'outtmpl': out_pattern,
-                        'writethumbnail': True,
-                        'progress_hooks': [my_hook],
-                        'postprocessors': [
-                            {'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'},
-                            {'key': 'EmbedThumbnail'},
-                            {'key': 'FFmpegMetadata'}
-                        ],
-                        'postprocessor_args': {
-                            'ffmpeg': ['-id3v2_version', '3']
-                        }
-                    }
-                else:
-                    if selected_res_str.isdigit():
-                        # نفضّل h264 داخل mp4 لأعلى توافق، مع بدائل احتياطية.
-                        fmt = (f'bestvideo[height<={selected_res_str}][vcodec^=avc]+bestaudio[ext=m4a]'
-                               f'/bestvideo[height<={selected_res_str}]+bestaudio'
-                               f'/best[height<={selected_res_str}]/best')
-                    else:
-                        # "أعلى جودة متاحة": بدون سقف ارتفاع (قد تكون 4K)
-                        fmt = 'bestvideo+bestaudio/best'
-
-                    dl_opts = {
-                        **common_ydl_opts,
-                        'format': fmt,
-                        'outtmpl': out_pattern,
-                        'progress_hooks': [my_hook],
-                        'merge_output_format': 'mp4'
-                    }
-
-                with yt_dlp.YoutubeDL(dl_opts) as ydl:
-                    info_dict = ydl.extract_info(input_val, download=True)
-                    output_file_path = resolve_final_path(ydl, info_dict, choice)
-
-                # التعرّف على المغني والألبوم وتثبيتهما في وسوم MP3
-                if choice == "2":
-                    artist_hint = (info_dict.get("artist") or info_dict.get("uploader")
-                                   or info_dict.get("channel"))
-                    music_meta = enrich_music_metadata(info_dict.get("title"), artist_hint)
-                    if music_meta:
-                        apply_mp3_tags(output_file_path, music_meta)
-
-            else:
-                if not os.path.exists(input_val):
-                    raise Exception(
-                        "ملف الفيديو المحلي غير موجود على الكمبيوتر!" if lang != "English" else "Local video file not found!")
-
-                has_audio, has_video, duration = probe_media(input_val)
-                if not has_audio:
-                    raise Exception(
-                        "الملف لا يحتوي على أي مسار صوتي!" if lang != "English" else "This file has no audio stream!")
-
-                base_name = os.path.splitext(os.path.basename(input_val))[0]
-                output_audio = os.path.join(download_folder, f"{base_name}.mp3")
-
-                if os.path.abspath(input_val) == os.path.abspath(output_audio):
-                    output_audio = os.path.join(download_folder, f"{base_name}_audio.mp3")
-
-                self.ui(self._set_status,
-                        "🎵 Extracting Audio & Embedding Cover..." if lang == "English"
-                        else "🎵 جاري استخراج الصوت ودمج الغلاف داخلياً...")
-
-                cmd = [ffmpeg_path, '-y', '-i', input_val]
-                if has_video:
-                    # صورة واحدة كغلاف، ومن دون قفز زمني إذا كان الملف أقصر من ثانية
-                    seek = '00:00:01' if (duration is None or duration > 1) else '00:00:00'
-                    # تنبيه: لا تضِف '-frames:v 1' هنا أبداً!
-                    # هذا الخيار يوقف ffmpeg فور بلوغ حدّ الإطارات فيُقطّع المخرج إلى ~0.05 ثانية
-                    # (الصوت كله يضيع). محاضر MP3 يكتب إطار APIC واحداً تلقائياً للغلاف،
-                    # لذا التحويل بدونه يعطي المدة كاملة + غلاف واحد فقط (تم التحقق على فيديو 60 ثانية).
-                    cmd += ['-ss', seek, '-i', input_val,
-                            '-map', '0:a', '-map', '1:v:0',
-                            '-acodec', 'libmp3lame', '-ab', '192k',
-                            '-id3v2_version', '3',
-                            '-disposition:v:0', 'attached_pic']
-                else:
-                    cmd += ['-map', '0:a',
-                            '-acodec', 'libmp3lame', '-ab', '192k',
-                            '-id3v2_version', '3']
-                cmd += [output_audio]
-
-                # نعرف المسار قبل التشغيل حتى نقدر نحذف الملف الناقص لو اتلغى
-                output_file_path = output_audio
-
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                self._ffmpeg_proc = proc
-                try:
-                    while True:
-                        try:
-                            _, stderr = proc.communicate(timeout=0.2)
-                            break
-                        except subprocess.TimeoutExpired:
-                            if self._cancel_event.is_set():
-                                proc.terminate()
-                                try:
-                                    proc.communicate(timeout=5)
-                                except Exception:
-                                    proc.kill()
-                                raise yt_dlp.utils.DownloadCancelled("cancelled by user")
-                finally:
-                    self._ffmpeg_proc = None
-
-                if proc.returncode != 0:
-                    raise Exception(ffmpeg_error_message(stderr))
-
-                # التعرّف على المغني والألبوم من اسم الملف ثم تثبيتهما في الوسوم
-                source_meta = enrich_music_metadata(
-                    os.path.splitext(os.path.basename(input_val))[0])
-                if source_meta:
-                    apply_mp3_tags(output_audio, source_meta)
-                    music_meta = source_meta
-
-            total_elapsed = time.time() - start_time
-            m, s = divmod(int(total_elapsed), 60)
-
-            extra = ""
-            if music_meta and music_meta.get("artist"):
-                if lang == "English":
-                    extra = f" | 🎤 {music_meta['artist']}"
-                    if music_meta.get("album"):
-                        extra += f" 💿 {music_meta['album']}"
-                else:
-                    extra = f" | 🎤 {music_meta['artist']}"
-                    if music_meta.get("album"):
-                        extra += f" 💿 {music_meta['album']}"
-
-            self.ui(self._set_status, f"🎉 {t['msg_success']} ({m:02d}:{s:02d})!{extra}")
-
-            if output_file_path and os.path.exists(output_file_path):
-                try:
-                    os.startfile(output_file_path)
-                except Exception as ex:
-                    logging.warning("تعذر الفتح التلقائي للملف: %s", ex)
-            elif output_file_path:
-                logging.warning("الملف النهائي غير موجود: %s", output_file_path)
-
-        except yt_dlp.utils.DownloadCancelled:
-            # إلغاء من المستخدم: لا نعرض رسالة خطأ، فقط تنظيف + تحديث الحالة
-            logging.info("تم إلغاء العملية بناء على طلب المستخدم")
-            if output_file_path and os.path.exists(output_file_path):
-                try:
-                    os.remove(output_file_path)
-                except Exception as exc:
-                    logging.warning("تعذر حذف الملف الناقص: %s", exc)
-            # yt-dlp يترك ملفات .part ناقصة — ننظّفها
-            try:
-                for name in os.listdir(download_folder):
-                    if name.endswith((".part", ".ytdl", ".temp")):
-                        os.remove(os.path.join(download_folder, name))
-            except Exception as exc:
-                logging.warning("تعذر تنظيف الملفات الناقصة: %s", exc)
-            self.ui(self._set_status, t["status_cancelled"])
-
-        except Exception as e:
-            logging.exception("عملية فشلت")
-            self.ui(self._set_status, "❌ Error!" if lang == "English" else "❌ خطأ!")
-            if "DRM" in str(e).upper():
-                self.ui(messagebox.showwarning, t["err_title"], t["drm_msg"])
-            else:
-                self.ui(messagebox.showerror, t["err_title"], f"{t['err_text']}{e}")
-
-        finally:
-            self.ui(self._enable_button)
+# ---------------------------------------------------------------------------
+# 5. Spotify link resolution (metadata -> matching public source)
+#    Spotify streams are DRM-protected; we read public track metadata from the
+#    embed page and download the same track from a public source (YouTube /
+#    SoundCloud search) as MP3. No DRM is bypassed.
+# ---------------------------------------------------------------------------
+_SPOTIFY_RE = re.compile(
+    r"https?://open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|album|playlist)/([A-Za-z0-9]+)",
+    re.IGNORECASE)
+
+
+def spotify_target(url):
+    m = _SPOTIFY_RE.search(url or "")
+    return (m.group(1).lower(), m.group(2)) if m else None
+
+
+def is_spotify_url(url):
+    return bool(spotify_target(url))
+
+
+def _fetch_spotify_embed(kind, sid, timeout=10):
+    url = f"https://open.spotify.com/embed/{kind}/{sid}"
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        html = resp.read().decode("utf-8", "ignore")
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
+    if not m:
+        raise RuntimeError("Spotify embed data not found")
+    data = json.loads(m.group(1))
+    return (data.get("props", {}).get("pageProps", {}).get("state", {})
+            .get("data", {}).get("entity", {}))
+
+
+def spotify_tracks(url, timeout=10):
+    """Return [(title, artist), ...] for a Spotify track/album/playlist link."""
+    target = spotify_target(url)
+    if not target:
+        return []
+    kind, sid = target
+    entity = _fetch_spotify_embed(kind, sid, timeout)
+    if kind == "track":
+        title = (entity.get("name") or "").strip()
+        artists = ", ".join(a.get("name") for a in (entity.get("artists") or []) if a.get("name"))
+        return [(title, artists)] if title else []
+    out = []
+    for item in (entity.get("trackList") or []):
+        title = (item.get("title") or item.get("name") or "").strip()
+        artist = (item.get("subtitle") or "").strip()
+        if title:
+            out.append((title, artist))
+    return out
 
 
 # ---------------------------------------------------------------------------
-# مانع التشغيل المتعدد — نافذة واحدة فقط في كل مرة على نفس الجهاز
+# 6. Auto-update from GitHub releases
 # ---------------------------------------------------------------------------
-_SINGLE_INSTANCE_MUTEX = None
-_WINDOW_TITLE = "skyV"
-_ERROR_ALREADY_EXISTS = 183
-
-
-def ensure_single_instance():
-    """يمنع فتح البرنامج أكثر من مرة على نفس الجهاز.
-
-    يعمل بـ mutex من نواة Windows (اسم ثابت) — فيلتقط الحالتين معاً:
-    تشغيل الـ exe مرتين أو تشغيل main.py والـ exe معاً.
-
-    عند وجود نسخة مفتوحة: يُعيد التركيز عليها (ويومض مكانها في شريط
-    المهام إن تعذّر ذلك) ثم يُرجع False فيخرج بلا فتح نافذة جديدة.
-    عند أي خطأ غير متوقع يُرجع True (لا نمنع المستخدم من التشغيل أبداً).
-    """
-    global _SINGLE_INSTANCE_MUTEX
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
-        kernel32.CreateMutexW.restype = ctypes.c_void_p
-        _SINGLE_INSTANCE_MUTEX = kernel32.CreateMutexW(
-            None, False, r"Local\skyV_single_instance_v1")
-        if ctypes.get_last_error() != _ERROR_ALREADY_EXISTS:
-            return True                      # نحن الأولى — افتح عادي
-
-        logging.info("تم رفض تشغيل نسخة ثانية — البرنامج مفتوح بالفعل")
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
-        user32.FindWindowW.restype = ctypes.c_void_p
-        user32.IsIconic.argtypes = (ctypes.c_void_p,)
-        user32.ShowWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
-        user32.SetForegroundWindow.argtypes = (ctypes.c_void_p,)
-        user32.FlashWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
-        hwnd = user32.FindWindowW(None, _WINDOW_TITLE)
-        if hwnd:
-            if user32.IsIconic(hwnd):
-                user32.ShowWindow(hwnd, 9)               # SW_RESTORE من المصغر
-            if not user32.SetForegroundWindow(hwnd):
-                user32.FlashWindow(hwnd, True)           # يومض في شريط المهام
-        else:
-            logging.warning("نسخة ثانية محجوبة ولم يُعثر على نافذة سابقة")
-        return False
-    except Exception as e:
-        logging.warning("single-instance check failed: %s", e)
-        return True                        # عند أي شك: اسمح بالتشغيل
-
-
-# ---------------------------------------------------------------------------
-# Auto-update from GitHub releases
-# ---------------------------------------------------------------------------
-APP_VERSION = "2.0.0"
-GITHUB_REPO = "FZA3HA/skyV"
-UPDATE_ASSET = "skyV.exe"
-_GITHUB_API = "https://api.github.com/repos/" + GITHUB_REPO
-
-
 def _version_key(version):
-    """Convert '2.0.0' -> (2, 0, 0) for comparison."""
     return tuple(int(p) for p in version.split("."))
 
 
@@ -1493,14 +583,56 @@ def check_for_update():
     return None
 
 
-def install_update(asset_url):
-    """Download the update asset and replace the running exe."""
+def install_update(asset_url, progress=None):
+    """Download the update exe and swap it in (rename while running)."""
     fd, tmp_path = tempfile.mkstemp(suffix=".exe", prefix="skyV_update_")
     os.close(fd)
     try:
-        urllib.request.urlretrieve(asset_url, tmp_path)
+        req = urllib.request.Request(asset_url, headers={"User-Agent": "skyV-updater/1.0"})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            done = 0
+            last_report = 0.0
+            with open(tmp_path, "wb") as f:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    now = time.time()
+                    if progress and (now - last_report >= 0.15 or done == total):
+                        last_report = now
+                        try:
+                            progress(done, total)
+                        except Exception:
+                            pass
+        if total and done != total:
+            raise IOError("incomplete update download")
+        if progress:
+            try:
+                progress(total or done, total or done)
+            except Exception:
+                pass
         target = sys.executable
-        shutil.copyfile(tmp_path, target)
+        backup = target + ".old"
+        try:
+            if os.path.exists(backup):
+                os.remove(backup)
+        except OSError:
+            pass
+        os.replace(target, backup)
+        try:
+            shutil.copyfile(tmp_path, target)
+        except Exception:
+            try:
+                os.replace(backup, target)
+            except OSError:
+                pass
+            raise
         return True
     except Exception as e:
         logging.error("update install failed: %s", e)
@@ -1512,27 +644,2132 @@ def install_update(asset_url):
             pass
 
 
-if __name__ == '__main__':
+def cleanup_old_update():
+    if getattr(sys, "frozen", False):
+        backup = sys.executable + ".old"
+        if os.path.exists(backup):
+            try:
+                os.remove(backup)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# 7. Download task model
+# ---------------------------------------------------------------------------
+class TaskPaused(Exception):
+    """Raised cooperatively when the user pauses a task."""
+
+
+class TaskCancelled(Exception):
+    """Raised cooperatively when the user cancels a task."""
+
+
+class TaskError(Exception):
+    """Error carrying a localizable kind."""
+
+    def __init__(self, kind, message=""):
+        super().__init__(message or kind)
+        self.kind = kind
+
+
+class DownloadTask:
+    def __init__(self, tid, input_value, kind, quality, folder,
+                 title="", origin="direct", spotify_meta=None):
+        self.tid = tid
+        self.input_value = input_value
+        self.kind = kind                  # video | audio | convert
+        self.quality = quality            # height digits or ""
+        self.folder = folder
+        self.origin = origin              # direct | spotify
+        self.spotify_meta = spotify_meta  # (title, artist)
+        self.title = title
+        self.state = "queued"             # queued|running|paused|done|error|cancelled
+        self.stage = "queued"
+        self.cancel_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.proc = None                  # ffmpeg process for convert mode
+        self.tmpdir = None
+        self.output_path = None
+        self.percent = 0.0
+        self.speed_text = ""
+        self.eta_text = ""
+        self.error_kind = None
+        self.error = ""
+        self.elapsed_accum = 0.0
+        self.wait_pos = 0
+        self.last_emit = 0.0
+        self.meta = None
+
+
+# ---------------------------------------------------------------------------
+# 8. Desktop application (UI + queue engine)
+# ---------------------------------------------------------------------------
+class SkyVDownloaderApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("skyV")
+        self.root.minsize(940, 660)
+
+        # Dark "midnight + electric blue" theme
+        self.bg = "#0B1020"
+        self.header_bg = "#0E1529"
+        self.panel = "#111A2E"
+        self.card = "#17233A"
+        self.card_hover = "#1F2E4B"
+        self.border = "#263553"
+        self.input_bg = "#0D1527"
+        self.input_border = "#2C3C5C"
+        self.fg = "#EAF0FF"
+        self.muted = "#8C9AB5"
+        self.accent = "#4F8CFF"
+        self.accent_hover = "#6EA2FF"
+        self.accent_soft = "#9DC0FF"
+        self.chip_bg = "#223152"
+        self.success = "#34D399"
+        self.warning = "#FBBF24"
+        self.danger = "#F87171"
+        self.danger_bg = "#3B1D26"
+        self.trough = "#0C1426"
+
+        self.lang = "ar"
+        self.mode = "video"
+        self._ui_queue = queue.Queue()
+        self._fetch_job = None
+        self._fetch_seq = 0
+        self._resolutions = []
+        self._tasks = {}
+        self._order = []
+        self._task_widgets = {}
+        self._next_tid = 0
+        self._resume_priority = []
+        self._spotify_expanding = False
+        self._form_msg_key = None
+        self._form_msg_color = self.muted
+        self._form_msg_raw = None
+        self._form_msg_fmt = None
+        self._closing = False
+        self._normal_geometry = None
+        self._update_dialog = None
+        self._update_bar = None
+        self._update_lbl = None
+        self._poll_job = None
+        self._update_check_job = None
+        saved_settings = self._load_settings()
+        if saved_settings.get("lang") in ("ar", "en"):
+            self.lang = saved_settings["lang"]
+        self._build_texts()
+
+        self._setup_styles()
+        self._setup_icon()
+        self._create_widgets()
+        self._apply_initial_geometry()
+        self._bind_events()
+        self.update_ui_language()
+        self._apply_theme_options()
+        self._poll_job = self.root.after(40, self._poll_ui_queue)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if getattr(sys, "frozen", False):
+            self._update_check_job = self.root.after(1200, self._start_update_check)
+
+    # ------------------------------------------------------------------
+    # Localized texts
+    # ------------------------------------------------------------------
+    def _build_texts(self):
+        self.texts = {
+            "ar": {
+                "subtitle": "تحميل وتحويل الوسائط — باحترافية",
+                "form_title": "تحميل جديد",
+                "url_label": "رابط الفيديو / الأغنية",
+                "local_label": "اختر ملف فيديو محلي",
+                "paste_btn": "لصق",
+                "browse_btn": "تصفح",
+                "type_label": "نوع التحميل",
+                "type_video": "فيديو",
+                "type_audio": "صوت MP3",
+                "type_convert": "تحويل ملف",
+                "quality_label": "الجودة",
+                "quality_best": "أعلى جودة متاحة",
+                "quality_audio": "MP3 · 192 kbps",
+                "folder_label": "مجلد الحفظ",
+                "change_btn": "تغيير",
+                "add_btn": "＋  إضافة إلى قائمة الانتظار",
+                "tips": ("• حتى 5 تحميلات معًا والباقي في الانتظار بالترتيب\n"
+                         "• إيقاف مؤقت / استئناف / إلغاء لكل ملف على حدة\n"
+                         "• روابط Spotify تُنزَّل MP3 من مصدر عام مطابق"),
+                "folder_title": "اختر مجلد الحفظ",
+                "file_title": "اختر ملف فيديو",
+                "queue_title": "قائمة التحميل",
+                "q_active": "قيد التحميل",
+                "q_waiting": "في الانتظار",
+                "q_paused": "متوقف",
+                "queue_empty": "لا توجد تحميلات بعد\nأضف رابطًا من اليسار لتبدأ",
+                "st_waiting": "في الانتظار",
+                "st_downloading": "جاري التحميل",
+                "st_converting": "جاري التحويل",
+                "st_processing": "جاري المعالجة",
+                "st_tagging": "إضافة الوسوم",
+                "st_resolving": "جاري البحث عن الأغنية",
+                "st_paused": "متوقف مؤقتًا — اضغط استئناف للمتابعة",
+                "st_pausing": "جاري الإيقاف...",
+                "st_cancelling": "جاري الإلغاء...",
+                "st_done": "تم بنجاح",
+                "st_error": "فشل",
+                "st_cancelled": "تم الإلغاء",
+                "eta_prefix": "متبقي",
+                "btn_pause": "إيقاف مؤقت",
+                "btn_resume": "استئناف",
+                "btn_cancel": "إلغاء",
+                "btn_remove": "إزالة",
+                "badge_video": "MP4",
+                "badge_best": "أفضل",
+                "badge_audio": "MP3 · 192k",
+                "badge_spotify": "Spotify → MP3",
+                "badge_convert": "فيديو → MP3",
+                "err_drm": "محمي بحقوق رقمية (DRM)",
+                "err_missing_file": "الملف المحلي غير موجود",
+                "err_no_audio": "الملف لا يحتوي على صوت",
+                "err_ffmpeg": "ffmpeg غير متاح",
+                "err_spotify_nf": "لم يُعثر على الأغنية على مصدر عام",
+                "msg_added": "تمت الإضافة إلى قائمة الانتظار",
+                "msg_url_required": "أدخل رابطًا صحيحًا يبدأ بـ http/https",
+                "msg_file_required": "اختر ملف فيديو موجودًا أولًا",
+                "msg_clipboard_empty": "الحافظة فارغة",
+                "msg_folder_error": "تعذر إنشاء مجلد الحفظ",
+                "fetch_loading": "جاري اكتشاف الجودات...",
+                "fetch_ready": "تم جلب الجودات المتاحة",
+                "fetch_error": "تعذر جلب الجودات — تحقق من الرابط",
+                "spotify_hint": "رابط Spotify: سيتم تنزيل الأغنية MP3 من مصدر عام مطابق",
+                "spotify_playlist_hint": "قائمة/ألبوم Spotify: جاري قراءة الأغاني...",
+                "spotify_queued": "Spotify: تمت الإضافة — سيُبحث عن الأغنية تلقائيًا",
+                "spotify_added": "Spotify: تمت إضافة {n} أغنية إلى الانتظار",
+                "spotify_failed": "تعذر قراءة رابط Spotify",
+                "spotify_busy": "جاري قراءة قائمة Spotify حاليًا...",
+                "spotify_unsupported": "استخدم رابط أغنية أو ألبوم أو قائمة من Spotify",
+                "contact": "تواصل مع المطور",
+                "exit_title": "تحميلات نشطة",
+                "exit_ask": ("توجد {n} عملية تحميل/انتظار. هل تريد الخروج وإلغاءها؟"),
+                "help_title": "مميزات skyV",
+                "help_text": (
+                    "• قائمة انتظار احترافية: حتى 5 تحميلات معًا والباقي يبدأ بالترتيب.\n"
+                    "• إيقاف مؤقت واستئناف وإلغاء لكل ملف بشكل مستقل.\n"
+                    "• اكتشاف جودات الفيديو تلقائيًا من الرابط.\n"
+                    "• تحميل الصوت MP3 مع الغلاف والوسوم (المغني/الألبوم).\n"
+                    "• تحويل ملف فيديو محلي إلى MP3 مع الغلاف.\n"
+                    "• روابط Spotify: قراءة بيانات الأغنية وتنزيلها MP3 من مصدر عام مطابق.\n"
+                    "• واجهة داكنة عصرية + لغتان (عربي / English).\n"
+                    "• يتذكر مكان وحجم النافذة عند إعادة التشغيل.\n"
+                    "• تحديث تلقائي من GitHub Releases.\n"
+                    "• السجل في skyV.log."
+                ),
+                "update_title": "تحديث skyV",
+                "update_available": "يوجد إصدار جديد ({v}) متاح.\nهل تريد التحديث الآن؟",
+                "update_downloading": "جاري تنزيل التحديث...",
+                "update_installed": "تم تثبيت التحديث. أعد فتح skyV لاستخدام الإصدار الجديد.",
+                "update_failed": "تعذر تنزيل التحديث أو تثبيته.",
+            },
+            "en": {
+                "subtitle": "Media downloader & converter — done right",
+                "form_title": "New Download",
+                "url_label": "Video / audio link",
+                "local_label": "Choose a local video file",
+                "paste_btn": "Paste",
+                "browse_btn": "Browse",
+                "type_label": "Download type",
+                "type_video": "Video",
+                "type_audio": "MP3 Audio",
+                "type_convert": "Convert file",
+                "quality_label": "Quality",
+                "quality_best": "Best available",
+                "quality_audio": "MP3 · 192 kbps",
+                "folder_label": "Save to",
+                "change_btn": "Change",
+                "add_btn": "＋  Add to queue",
+                "tips": ("• Up to 5 downloads at once; the rest wait in order\n"
+                         "• Pause / resume / cancel each file independently\n"
+                         "• Spotify links are saved as MP3 from a matching public source"),
+                "folder_title": "Choose save folder",
+                "file_title": "Choose a video file",
+                "queue_title": "Download Queue",
+                "q_active": "Active",
+                "q_waiting": "Waiting",
+                "q_paused": "Paused",
+                "queue_empty": "No downloads yet\nAdd a link from the left to start",
+                "st_waiting": "Waiting",
+                "st_downloading": "Downloading",
+                "st_converting": "Converting",
+                "st_processing": "Processing",
+                "st_tagging": "Tagging",
+                "st_resolving": "Finding the track",
+                "st_paused": "Paused — press Resume to continue",
+                "st_pausing": "Pausing...",
+                "st_cancelling": "Cancelling...",
+                "st_done": "Completed",
+                "st_error": "Failed",
+                "st_cancelled": "Cancelled",
+                "eta_prefix": "ETA",
+                "btn_pause": "Pause",
+                "btn_resume": "Resume",
+                "btn_cancel": "Cancel",
+                "btn_remove": "Remove",
+                "badge_video": "MP4",
+                "badge_best": "Best",
+                "badge_audio": "MP3 · 192k",
+                "badge_spotify": "Spotify → MP3",
+                "badge_convert": "Video → MP3",
+                "err_drm": "DRM-protected content",
+                "err_missing_file": "Local file not found",
+                "err_no_audio": "File has no audio stream",
+                "err_ffmpeg": "ffmpeg is not available",
+                "err_spotify_nf": "Track not found on a public source",
+                "msg_added": "Added to queue",
+                "msg_url_required": "Enter a valid http(s) link",
+                "msg_file_required": "Choose an existing video file first",
+                "msg_clipboard_empty": "Clipboard is empty",
+                "msg_folder_error": "Could not create the save folder",
+                "fetch_loading": "Discovering qualities...",
+                "fetch_ready": "Qualities loaded",
+                "fetch_error": "Could not load qualities — check the link",
+                "spotify_hint": "Spotify link: the track will be saved as MP3 from a matching public source",
+                "spotify_playlist_hint": "Spotify album/playlist: reading tracks...",
+                "spotify_queued": "Spotify: added — the track will be matched automatically",
+                "spotify_added": "Spotify: {n} tracks added to the queue",
+                "spotify_failed": "Could not read the Spotify link",
+                "spotify_busy": "A Spotify playlist is already being read...",
+                "spotify_unsupported": "Use a Spotify track, album, or playlist link",
+                "contact": "Contact the developer",
+                "exit_title": "Active downloads",
+                "exit_ask": "{n} download(s) are still active or waiting. Exit and cancel them?",
+                "help_title": "skyV features",
+                "help_text": (
+                    "• Professional queue: up to 5 downloads at once, the rest start in order.\n"
+                    "• Pause, resume, and cancel each file independently.\n"
+                    "• Auto-detects available video qualities from the link.\n"
+                    "• MP3 audio download with cover art and tags (artist/album).\n"
+                    "• Convert a local video file to MP3 with cover art.\n"
+                    "• Spotify links: track metadata is matched and saved as MP3 from a public source.\n"
+                    "• Modern dark UI + two languages (Arabic / English).\n"
+                    "• Remembers window position and size between runs.\n"
+                    "• Auto-update from GitHub Releases.\n"
+                    "• Logs to skyV.log."
+                ),
+                "update_title": "skyV update",
+                "update_available": "A new version ({v}) is available.\nUpdate now?",
+                "update_downloading": "Downloading update...",
+                "update_installed": "Update installed. Open skyV again to use the new version.",
+                "update_failed": "Failed to download or install the update.",
+            },
+        }
+
+    def t(self):
+        return self.texts[self.lang]
+
+    # ------------------------------------------------------------------
+    # Settings (window geometry)
+    # ------------------------------------------------------------------
+    def _settings_path(self):
+        return os.path.join(app_data_dir(), _SETTINGS_FILE)
+
+    def _load_settings(self):
+        try:
+            with open(self._settings_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_settings(self):
+        try:
+            data = self._load_settings()
+            state = self.root.state()
+            geom = self.root.geometry()
+            if state == "normal":
+                self._normal_geometry = geom
+            data["geometry"] = self._normal_geometry or geom
+            data["zoomed"] = (state == "zoomed")
+            data["lang"] = self.lang
+            with open(self._settings_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            logging.debug("settings save skipped: %s", exc)
+
+    def _valid_geometry(self, value):
+        return bool(re.fullmatch(r"\d{3,5}x\d{3,5}[+-]-?\d{1,5}[+-]-?\d{1,5}", value or ""))
+
+    @staticmethod
+    def _geometry_position(token, screen, size):
+        """Resolve a Tk geometry X/Y token to absolute screen pixels."""
+        if token.startswith("+-"):
+            return int(token[1:])
+        if token.startswith("-"):
+            return screen - size - int(token[1:])
+        return int(token[1:])
+
+    def _on_root_configure(self, event):
+        if event.widget is not self.root or self._closing:
+            return
+        try:
+            if self.root.state() == "normal":
+                self._normal_geometry = self.root.geometry()
+        except Exception:
+            pass
+
+    def _apply_initial_geometry(self):
+        self.root.update_idletasks()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        saved = self._load_settings()
+        geom = saved.get("geometry")
+        if self._valid_geometry(geom):
+            m = re.fullmatch(r"(\d+)x(\d+)([+-]-?\d+)([+-]-?\d+)", geom)
+            if m:
+                w = max(940, int(m.group(1)))
+                h = max(660, int(m.group(2)))
+                x = self._geometry_position(m.group(3), sw, w)
+                y = self._geometry_position(m.group(4), sh, h)
+                # Keep the window reachable if monitors were disconnected.
+                if x > sw - 160:
+                    x = max(0, sw - w)
+                if x + w < 160:
+                    x = 0
+                if y > sh - 120:
+                    y = max(0, sh - h)
+                if y + h < 120:
+                    y = 0
+                self.root.geometry(f"{w}x{h}+{x}+{y}")
+                self._normal_geometry = f"{w}x{h}+{x}+{y}"
+                if saved.get("zoomed"):
+                    try:
+                        self.root.state("zoomed")
+                    except Exception:
+                        pass
+                return
+        w, h = 1080, 760
+        x = max(0, (sw - w) // 2)
+        y = max(0, (sh - h) // 3)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
+        self._normal_geometry = f"{w}x{h}+{x}+{y}"
+
+    # ------------------------------------------------------------------
+    # Icon / theme
+    # ------------------------------------------------------------------
+    def _setup_icon(self):
+        try:
+            myappid = "fza3ha.skyv.desktop.3"
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+        except Exception:
+            pass
+        ico = resource_path("icon.ico")
+        png = resource_path("icon.png")
+        self._icon_photo = None
+        self._logo_photo = None
+        try:
+            if os.path.exists(png):
+                self._icon_photo = tk.PhotoImage(file=png)
+                # 256 / 4 = 64px header logo
+                self._logo_photo = self._icon_photo.subsample(4, 4)
+                self.root.iconphoto(True, self._icon_photo)
+            if os.path.exists(ico):
+                try:
+                    self.root.iconbitmap(ico)
+                    self.root.iconbitmap(default=ico)
+                except Exception as exc_ico:
+                    logging.info("iconbitmap note: %s", exc_ico)
+                self.root.after(200, lambda: self._refresh_icon(ico))
+            logging.info("icons | png=%s ico=%s", os.path.exists(png), os.path.exists(ico))
+        except Exception as exc:
+            logging.warning("icon note: %s", exc)
+
+    def _refresh_icon(self, ico):
+        try:
+            self.root.iconbitmap(ico)
+            self.root.iconbitmap(default=ico)
+        except Exception:
+            pass
+
+    def _setup_styles(self):
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "Dark.TCombobox",
+            fieldbackground=self.input_bg,
+            background=self.card,
+            foreground=self.fg,
+            arrowcolor=self.fg,
+            bordercolor=self.input_border,
+            lightcolor=self.input_border,
+            darkcolor=self.input_border,
+            selectbackground=self.input_bg,
+            selectforeground=self.fg,
+            padding=5,
+        )
+        style.map(
+            "Dark.TCombobox",
+            fieldbackground=[("readonly", self.input_bg), ("disabled", self.input_bg)],
+            foreground=[("readonly", self.fg), ("disabled", self.muted)],
+            selectbackground=[("readonly", self.input_bg), ("!readonly", self.input_bg)],
+            selectforeground=[("readonly", self.fg), ("!readonly", self.fg)],
+            background=[("readonly", self.card), ("active", self.card_hover)],
+            arrowcolor=[("readonly", self.fg), ("disabled", self.muted)],
+        )
+        style.configure(
+            "Sky.Vertical.TScrollbar",
+            background=self.border,
+            troughcolor=self.panel,
+            bordercolor=self.panel,
+            darkcolor=self.border,
+            lightcolor=self.border,
+            arrowcolor=self.muted,
+            gripcount=0,
+        )
+        style.map("Sky.Vertical.TScrollbar", background=[("active", self.card_hover)])
+
+        def bar_style(name, color):
+            style.configure(
+                name,
+                troughcolor=self.trough,
+                background=color,
+                bordercolor=self.trough,
+                darkcolor=color,
+                lightcolor=color,
+                thickness=6,
+            )
+
+        bar_style("Sky.Horizontal.TProgressbar", self.accent)
+        bar_style("SkyPaused.Horizontal.TProgressbar", self.warning)
+        bar_style("SkyDone.Horizontal.TProgressbar", self.success)
+        bar_style("SkyError.Horizontal.TProgressbar", self.danger)
+        bar_style("SkyIdle.Horizontal.TProgressbar", self.border)
+        self.bar_style = {
+            "accent": "Sky.Horizontal.TProgressbar",
+            "paused": "SkyPaused.Horizontal.TProgressbar",
+            "done": "SkyDone.Horizontal.TProgressbar",
+            "error": "SkyError.Horizontal.TProgressbar",
+            "idle": "SkyIdle.Horizontal.TProgressbar",
+        }
+
+    def _apply_theme_options(self):
+        self.root.option_add("*TCombobox*Listbox.background", self.input_bg)
+        self.root.option_add("*TCombobox*Listbox.foreground", self.fg)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", self.accent)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        self.root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
+
+    # ------------------------------------------------------------------
+    # Widget construction
+    # ------------------------------------------------------------------
+    def _create_widgets(self):
+        self.root.configure(bg=self.bg)
+        self.root.grid_rowconfigure(1, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
+
+        # ---------------- Header ----------------
+        header = tk.Frame(self.root, bg=self.header_bg)
+        header.grid(row=0, column=0, sticky="ew")
+        header_inner = tk.Frame(header, bg=self.header_bg)
+        header_inner.pack(fill="x", padx=18, pady=10)
+
+        if self._logo_photo is not None:
+            tk.Label(header_inner, image=self._logo_photo, bg=self.header_bg).pack(side="left", padx=(0, 10))
+        brand = tk.Frame(header_inner, bg=self.header_bg)
+        brand.pack(side="left")
+        tk.Label(brand, text="skyV", font=("Segoe UI", 16, "bold"),
+                 bg=self.header_bg, fg=self.fg).pack(anchor="w")
+        self.brand_sub = tk.Label(brand, font=("Segoe UI", 8),
+                                  bg=self.header_bg, fg=self.muted)
+        self.brand_sub.pack(anchor="w")
+
+        self.help_btn = tk.Button(
+            header_inner, text="؟", font=("Segoe UI", 11, "bold"),
+            relief="flat", bd=0, cursor="hand2", padx=10, pady=3,
+            bg=self.chip_bg, fg=self.fg, activebackground=self.card_hover,
+            activeforeground=self.fg, command=self.show_help_dialog)
+        self.help_btn.pack(side="right")
+
+        self.lang_btns = {}
+        lang_box = tk.Frame(header_inner, bg=self.header_bg)
+        lang_box.pack(side="right", padx=(0, 10))
+        for code, label in (("ar", "عربي"), ("en", "EN")):
+            b = tk.Button(lang_box, text=label, font=("Segoe UI", 9, "bold"),
+                          relief="flat", bd=0, cursor="hand2", padx=12, pady=4,
+                          command=lambda c=code: self.set_language(c))
+            b.pack(side="left", padx=(0, 4))
+            self.lang_btns[code] = b
+        self._style_lang_buttons()
+
+        # ---------------- Main area ----------------
+        main = tk.Frame(self.root, bg=self.bg)
+        main.grid(row=1, column=0, sticky="nsew", padx=16, pady=14)
+        main.grid_rowconfigure(0, weight=1)
+        main.grid_columnconfigure(0, weight=5, uniform="cols")
+        main.grid_columnconfigure(1, weight=7, uniform="cols")
+
+        # ----- Left: new download form -----
+        self.form_panel = tk.Frame(main, bg=self.panel, highlightbackground=self.border,
+                                   highlightthickness=1)
+        self.form_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        body = tk.Frame(self.form_panel, bg=self.panel)
+        body.pack(fill="both", expand=True, padx=16, pady=14)
+
+        self.form_title_lbl = tk.Label(body, font=("Segoe UI", 13, "bold"),
+                                       bg=self.panel, fg=self.fg)
+        self.form_title_lbl.pack(anchor="w")
+
+        self.url_title_lbl = tk.Label(body, font=("Segoe UI", 9, "bold"),
+                                      bg=self.panel, fg=self.muted)
+        self.url_title_lbl.pack(anchor="w", pady=(14, 4))
+
+        self.input_box = tk.Frame(body, bg=self.input_bg, highlightbackground=self.input_border,
+                                  highlightthickness=1)
+        self.input_box.pack(fill="x")
+        self.url_var = tk.StringVar()
+        self.url_var.trace_add("write", self.on_url_change)
+        self.url_entry = tk.Entry(self.input_box, textvariable=self.url_var,
+                                  font=("Segoe UI", 10), bg=self.input_bg, fg=self.fg,
+                                  insertbackground=self.fg, relief="flat", bd=0)
+        self.url_entry.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        self.url_entry.bind("<Control-v>", self.paste_from_keyboard)
+        self.url_entry.bind("<Control-V>", self.paste_from_keyboard)
+        self.action_btn = tk.Button(
+            self.input_box, font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
+            cursor="hand2", bg=self.chip_bg, fg=self.fg,
+            activebackground=self.card_hover, activeforeground=self.fg,
+            padx=12, pady=4, command=self.perform_input_action)
+        self.action_btn.pack(side="right", padx=6, pady=5)
+
+        self.type_title_lbl = tk.Label(body, font=("Segoe UI", 9, "bold"),
+                                       bg=self.panel, fg=self.muted)
+        self.type_title_lbl.pack(anchor="w", pady=(14, 4))
+
+        mode_row = tk.Frame(body, bg=self.panel)
+        mode_row.pack(fill="x")
+        for i in range(3):
+            mode_row.grid_columnconfigure(i, weight=1, uniform="modes")
+        self.mode_btns = {}
+        for i, mode in enumerate(("video", "audio", "convert")):
+            b = tk.Button(mode_row, font=("Segoe UI", 9, "bold"), relief="flat", bd=0,
+                          cursor="hand2", padx=4, pady=6,
+                          command=lambda m=mode: self.set_mode(m))
+            b.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 4, 0))
+            self.mode_btns[mode] = b
+        self._style_mode_buttons()
+
+        qrow = tk.Frame(body, bg=self.panel)
+        qrow.pack(fill="x", pady=(12, 0))
+        self.quality_lbl = tk.Label(qrow, font=("Segoe UI", 9, "bold"),
+                                    bg=self.panel, fg=self.muted)
+        self.quality_lbl.pack(side="left")
+        self.quality_combo = ttk.Combobox(qrow, state="readonly", width=18,
+                                          font=("Segoe UI", 9), style="Dark.TCombobox")
+        self.quality_combo.pack(side="right")
+
+        self.folder_lbl = tk.Label(body, font=("Segoe UI", 9, "bold"),
+                                   bg=self.panel, fg=self.muted)
+        self.folder_lbl.pack(anchor="w", pady=(12, 4))
+        folder_row = tk.Frame(body, bg=self.input_bg, highlightbackground=self.input_border,
+                              highlightthickness=1)
+        folder_row.pack(fill="x")
+        self.folder_var = tk.StringVar()
+        try:
+            default_dl = os.path.join(os.path.expanduser("~"), "Downloads")
+            if not os.path.isdir(default_dl):
+                default_dl = os.path.expanduser("~")
+        except Exception:
+            default_dl = "."
+        self.folder_var.set(default_dl)
+        self.folder_entry = tk.Entry(folder_row, textvariable=self.folder_var,
+                                     font=("Segoe UI", 9), bg=self.input_bg, fg=self.fg,
+                                     readonlybackground=self.input_bg, relief="flat",
+                                     bd=0, state="readonly")
+        self.folder_entry.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        self.change_folder_btn = tk.Button(
+            folder_row, font=("Segoe UI", 8, "bold"), relief="flat", bd=0,
+            cursor="hand2", bg=self.chip_bg, fg=self.fg,
+            activebackground=self.card_hover, activeforeground=self.fg,
+            padx=12, pady=4, command=self.choose_folder)
+        self.change_folder_btn.pack(side="right", padx=6, pady=5)
+
+        self.add_btn = tk.Button(
+            body, font=("Segoe UI", 11, "bold"), relief="flat", bd=0, cursor="hand2",
+            bg=self.accent, fg="#FFFFFF", activebackground=self.accent_hover,
+            activeforeground="#FFFFFF", command=self.add_to_queue)
+        self.add_btn.pack(fill="x", pady=(16, 0), ipady=8)
+
+        self.form_msg_lbl = tk.Label(body, font=("Segoe UI", 9), bg=self.panel,
+                                     fg=self.muted, anchor="w", justify="left",
+                                     wraplength=360)
+        self.form_msg_lbl.pack(fill="x", pady=(8, 0))
+
+        self.tips_lbl = tk.Label(body, font=("Segoe UI", 8), bg=self.panel,
+                                 fg=self.muted, anchor="sw", justify="left",
+                                 wraplength=360)
+        self.tips_lbl.pack(side="bottom", fill="x", pady=(10, 0))
+
+        # ----- Right: download queue -----
+        self.queue_panel = tk.Frame(main, bg=self.panel, highlightbackground=self.border,
+                                    highlightthickness=1)
+        self.queue_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        qhead = tk.Frame(self.queue_panel, bg=self.panel)
+        qhead.pack(fill="x", padx=16, pady=(14, 8))
+        self.queue_title_lbl = tk.Label(qhead, font=("Segoe UI", 13, "bold"),
+                                        bg=self.panel, fg=self.fg)
+        self.queue_title_lbl.pack(side="left")
+        self.queue_counts_lbl = tk.Label(qhead, font=("Segoe UI", 8),
+                                         bg=self.panel, fg=self.muted)
+        self.queue_counts_lbl.pack(side="right")
+
+        qwrap = tk.Frame(self.queue_panel, bg=self.panel)
+        qwrap.pack(fill="both", expand=True, padx=(8, 4), pady=(0, 10))
+        self.queue_canvas = tk.Canvas(qwrap, bg=self.panel, highlightthickness=0, bd=0)
+        self.queue_scroll = ttk.Scrollbar(qwrap, orient="vertical",
+                                          command=self.queue_canvas.yview,
+                                          style="Sky.Vertical.TScrollbar")
+        self.queue_canvas.configure(yscrollcommand=self.queue_scroll.set)
+        self.queue_scroll.pack(side="right", fill="y")
+        self.queue_canvas.pack(side="left", fill="both", expand=True)
+        self.queue_list = tk.Frame(self.queue_canvas, bg=self.panel)
+        self.queue_window = self.queue_canvas.create_window((0, 0), window=self.queue_list,
+                                                             anchor="nw")
+        self.queue_list.bind("<Configure>", lambda e: self.queue_canvas.configure(
+            scrollregion=self.queue_canvas.bbox("all")))
+        self.queue_canvas.bind("<Configure>", lambda e: self.queue_canvas.itemconfigure(
+            self.queue_window, width=e.width))
+        self.empty_lbl = tk.Label(self.queue_list, font=("Segoe UI", 10),
+                                  bg=self.panel, fg=self.muted, justify="center")
+
+        # ---------------- Footer ----------------
+        footer = tk.Frame(self.root, bg=self.header_bg)
+        footer.grid(row=2, column=0, sticky="ew")
+        footer_inner = tk.Frame(footer, bg=self.header_bg)
+        footer_inner.pack(fill="x", padx=18, pady=6)
+        self.footer_brand = tk.Label(
+            footer_inner, text=f"skyV v{APP_VERSION}  ·  Created by FZA3HA",
+            font=("Segoe UI", 8), bg=self.header_bg, fg=self.muted)
+        self.footer_brand.pack(side="left")
+        self.contact_lbl = tk.Label(
+            footer_inner, font=("Segoe UI", 9, "underline"), bg=self.header_bg,
+            fg=self.accent_soft, cursor="hand2")
+        self.contact_lbl.pack(side="right")
+        self.contact_lbl.bind("<Button-1>", lambda e: self.open_contact_link())
+
+    # ------------------------------------------------------------------
+    # UI helpers
+    # ------------------------------------------------------------------
+    def ui(self, fn, *args):
+        self._ui_queue.put((fn, args))
+
+    def _poll_ui_queue(self):
+        self._poll_job = None
+        if self._closing:
+            return
+        try:
+            for _ in range(80):
+                fn, args = self._ui_queue.get_nowait()
+                try:
+                    fn(*args)
+                except Exception:
+                    logging.exception("UI callback failed: %r", fn)
+        except queue.Empty:
+            pass
+        if not self._closing:
+            self._poll_job = self.root.after(40, self._poll_ui_queue)
+
+    def set_form_msg(self, key=None, color=None, fmt=None, raw=None):
+        self._form_msg_key = key
+        self._form_msg_color = color or self.muted
+        self._form_msg_raw = raw
+        self._form_msg_fmt = fmt
+        self._render_form_msg()
+
+    def _render_form_msg(self):
+        text = ""
+        if self._form_msg_raw is not None:
+            text = self._form_msg_raw
+        elif self._form_msg_key:
+            text = self.t().get(self._form_msg_key, self._form_msg_key)
+            if self._form_msg_fmt:
+                try:
+                    text = text.format(**self._form_msg_fmt)
+                except Exception:
+                    pass
+        self.form_msg_lbl.config(text=text, fg=self._form_msg_color)
+
+    def _style_lang_buttons(self):
+        for code, btn in self.lang_btns.items():
+            active = code == self.lang
+            btn.config(
+                bg=self.accent if active else self.chip_bg,
+                fg="#FFFFFF" if active else self.muted,
+                activebackground=self.accent_hover if active else self.card_hover,
+                activeforeground="#FFFFFF" if active else self.fg)
+
+    def _style_mode_buttons(self):
+        for mode, btn in self.mode_btns.items():
+            active = mode == self.mode
+            btn.config(
+                bg=self.accent if active else self.input_bg,
+                fg="#FFFFFF" if active else self.muted,
+                activebackground=self.accent_hover if active else self.card_hover,
+                activeforeground="#FFFFFF" if active else self.fg)
+
+    def _on_mousewheel(self, event):
+        try:
+            widget = self.root.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            widget = None
+        inside = False
+        w = widget
+        while w is not None:
+            if w in (self.queue_canvas, self.queue_list):
+                inside = True
+                break
+            w = getattr(w, "master", None)
+        if inside:
+            step = -1 if event.delta > 0 else 1
+            self.queue_canvas.yview_scroll(step * max(1, abs(event.delta) // 120), "units")
+
+    def _bind_events(self):
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+
+    def choose_folder(self):
+        chosen = filedialog.askdirectory(title=self.t()["folder_title"],
+                                         initialdir=self.folder_var.get() or None)
+        if chosen:
+            self.folder_var.set(chosen)
+
+    def open_contact_link(self):
+        try:
+            webbrowser.open("https://fza3ha.github.io/")
+        except Exception as exc:
+            logging.warning("could not open contact link: %s", exc)
+
+    def show_help_dialog(self):
+        t = self.t()
+        messagebox.showinfo(t["help_title"], t["help_text"], parent=self.root)
+
+    # ------------------------------------------------------------------
+    # Language / mode / input handling
+    # ------------------------------------------------------------------
+    def set_language(self, code):
+        if code not in self.texts or code == self.lang:
+            return
+        self.lang = code
+        self._style_lang_buttons()
+        self.update_ui_language()
+
+    def update_ui_language(self):
+        t = self.t()
+        self.brand_sub.config(text=t["subtitle"])
+        self.form_title_lbl.config(text=t["form_title"])
+        self.type_title_lbl.config(text=t["type_label"])
+        self.mode_btns["video"].config(text=t["type_video"])
+        self.mode_btns["audio"].config(text=t["type_audio"])
+        self.mode_btns["convert"].config(text=t["type_convert"])
+        self.quality_lbl.config(text=t["quality_label"])
+        self.folder_lbl.config(text=t["folder_label"])
+        self.change_folder_btn.config(text=t["change_btn"])
+        self.add_btn.config(text=t["add_btn"])
+        self.tips_lbl.config(text=t["tips"])
+        self.queue_title_lbl.config(text=t["queue_title"])
+        self.empty_lbl.config(text=t["queue_empty"])
+        self.contact_lbl.config(text=t["contact"])
+        self._render_form_msg()
+        self._apply_mode_texts()
+        self._apply_quality_values()
+        for task in self._tasks.values():
+            self._render_task(task)
+        self._update_queue_header()
+
+    def _apply_mode_texts(self):
+        t = self.t()
+        if self.mode == "convert":
+            self.url_title_lbl.config(text=t["local_label"])
+            self.action_btn.config(text=t["browse_btn"])
+        else:
+            self.url_title_lbl.config(text=t["url_label"])
+            self.action_btn.config(text=t["paste_btn"])
+
+    def set_mode(self, mode):
+        if mode not in ("video", "audio", "convert"):
+            return
+        self.mode = mode
+        if mode != "video":
+            self._fetch_seq += 1
+        self._style_mode_buttons()
+        self._apply_mode_texts()
+        self._apply_quality_values()
+        if mode == "video":
+            url = self.url_var.get().strip()
+            if url.startswith(("http://", "https://")):
+                if is_spotify_url(url):
+                    self.set_form_msg("spotify_hint", color=self.accent_soft)
+                else:
+                    self._schedule_fetch(url)
+
+    def _apply_quality_values(self):
+        t = self.t()
+        if self.mode in ("audio", "convert"):
+            self.quality_combo.config(state="disabled", values=[t["quality_audio"]])
+            self.quality_combo.current(0)
+            return
+        self.quality_combo.config(state="readonly")
+        values = [t["quality_best"]] + [f"{h}p" for h in self._resolutions]
+        self.quality_combo.config(values=values)
+        self.quality_combo.current(0)
+
+    def _selected_quality(self):
+        if self.mode != "video":
+            return ""
+        value = (self.quality_combo.get() or "").strip()
+        m = re.fullmatch(r"(\d{3,4})p", value)
+        return m.group(1) if m else ""
+
+    def perform_input_action(self):
+        if self.mode == "convert":
+            path = filedialog.askopenfilename(
+                title=self.t()["file_title"],
+                filetypes=[("Video Files", "*.mp4 *.mkv *.avi *.mov *.webm *.m4v"),
+                           ("All Files", "*.*")])
+            if path:
+                self.url_var.set(path)
+            return
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            self.set_form_msg("msg_clipboard_empty", color=self.warning)
+            return
+        if text:
+            self.url_var.set(text.strip())
+
+    def paste_from_keyboard(self, event):
+        if self.mode == "convert":
+            return None
+        text = None
+        try:
+            text = self.root.clipboard_get()
+        except Exception:
+            pass
+        if text:
+            self.url_var.set(text.strip())
+        return "break"
+
+    def on_url_change(self, *args):
+        url = self.url_var.get().strip()
+        if self._fetch_job is not None:
+            try:
+                self.root.after_cancel(self._fetch_job)
+            except Exception:
+                pass
+            self._fetch_job = None
+        if self.mode != "video":
+            self._fetch_seq += 1  # invalidate any in-flight quality probe
+            return
+        if not url.startswith(("http://", "https://")):
+            self._fetch_seq += 1
+            return
+        if is_spotify_url(url):
+            self._fetch_seq += 1
+            self._resolutions = []
+            self._apply_quality_values()
+            self.set_form_msg("spotify_hint", color=self.accent_soft)
+            return
+        self._schedule_fetch(url)
+
+    def _schedule_fetch(self, url):
+        self._fetch_job = self.root.after(650, lambda: self._start_fetch(url))
+
+    def _start_fetch(self, url):
+        self._fetch_job = None
+        self._fetch_seq += 1
+        seq = self._fetch_seq
+        self.set_form_msg("fetch_loading", color=self.muted)
+        threading.Thread(target=self._fetch_worker, args=(url, seq), daemon=True).start()
+
+    def _fetch_worker(self, url, seq):
+        heights = []
+        ok = False
+        try:
+            opts = ydl_base_opts()
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            if info and "entries" in info:
+                entries = [e for e in (info.get("entries") or []) if e]
+                info = entries[0] if entries else {}
+            formats = (info or {}).get("formats") or []
+            heights = sorted({
+                f.get("height") for f in formats
+                if f.get("height") and f.get("vcodec") != "none"
+            }, reverse=True)
+            ok = True
+        except Exception as e:
+            logging.warning("quality fetch failed: %s", e)
+        self.ui(self._finish_fetch, seq, heights, ok)
+
+    def _finish_fetch(self, seq, heights, ok):
+        if seq != self._fetch_seq:
+            return
+        if ok:
+            self._resolutions = heights
+            if self.mode == "video":
+                self._apply_quality_values()
+            self.set_form_msg("fetch_ready", color=self.success)
+        else:
+            self._resolutions = []
+            if self.mode == "video":
+                self._apply_quality_values()
+            self.set_form_msg("fetch_error", color=self.warning)
+
+    # ------------------------------------------------------------------
+    # Adding tasks
+    # ------------------------------------------------------------------
+    def add_to_queue(self):
+        text = self.url_var.get().strip()
+        if self.mode == "convert":
+            if not text:
+                self.set_form_msg("msg_file_required", color=self.warning)
+                return
+            if not os.path.isfile(text):
+                self.set_form_msg("msg_file_required", color=self.warning)
+                return
+            folder = self.folder_var.get().strip() or "."
+            task = DownloadTask(self._next_id(), text, "convert", "", folder,
+                                title=os.path.basename(text))
+            self._add_task(task)
+            self.url_var.set("")
+            self.set_form_msg("msg_added", color=self.success)
+            return
+
+        if not re.match(r"^https?://", text, re.I):
+            self.set_form_msg("msg_url_required", color=self.warning)
+            return
+        folder = self.folder_var.get().strip() or "."
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception:
+            self.set_form_msg("msg_folder_error", color=self.danger)
+            return
+
+        if is_spotify_url(text):
+            target = spotify_target(text)
+            if not target:
+                self.set_form_msg("spotify_unsupported", color=self.warning)
+                return
+            kind, sid = target
+            if kind == "track":
+                task = DownloadTask(self._next_id(), text, "audio", "", folder,
+                                    title=f"Spotify · {sid}", origin="spotify")
+                self._add_task(task)
+                self.url_var.set("")
+                self.set_form_msg("spotify_queued", color=self.accent_soft)
+                return
+            if self._spotify_expanding:
+                self.set_form_msg("spotify_busy", color=self.warning)
+                return
+            self._spotify_expanding = True
+            self.url_var.set("")
+            self.set_form_msg("spotify_playlist_hint", color=self.accent_soft)
+            threading.Thread(target=self._spotify_expand_worker,
+                             args=(text, folder), daemon=True).start()
+            return
+
+        kind = "audio" if self.mode == "audio" else "video"
+        quality = self._selected_quality()
+        fallback = urllib.parse.urlparse(text).netloc or text
+        task = DownloadTask(self._next_id(), text, kind, quality, folder, title=fallback)
+        self._add_task(task)
+        self.url_var.set("")
+        self.set_form_msg("msg_added", color=self.success)
+
+    def _spotify_expand_worker(self, url, folder):
+        try:
+            tracks = spotify_tracks(url)
+            err = None
+        except Exception as exc:
+            logging.warning("Spotify expand failed: %s", exc)
+            tracks, err = [], str(exc)
+        self.ui(self._spotify_expand_done, tracks, folder, err)
+
+    def _spotify_expand_done(self, tracks, folder, err):
+        self._spotify_expanding = False
+        if not tracks:
+            self.set_form_msg("spotify_failed", color=self.danger)
+            return
+        tasks = []
+        for title, artist in tracks[:100]:
+            display = f"{title} — {artist}" if artist else title
+            tasks.append(DownloadTask(self._next_id(), "", "audio", "", folder,
+                                      title=display, origin="spotify",
+                                      spotify_meta=(title, artist)))
+        self._add_tasks(tasks)
+        self.set_form_msg("spotify_added", color=self.success, fmt={"n": len(tasks)})
+
+    def _next_id(self):
+        self._next_tid += 1
+        return self._next_tid
+
+    def _add_task(self, task):
+        self._add_tasks([task])
+
+    def _add_tasks(self, tasks):
+        if not tasks:
+            return
+        for task in tasks:
+            self._tasks[task.tid] = task
+            self._order.append(task.tid)
+            self._create_task_card(task)
+        self._trim_finished()
+        self._repack_queue()
+        self._schedule()
+
+    def _trim_finished(self):
+        finished = [tid for tid in self._order
+                    if tid in self._tasks and self._tasks[tid].state in ("done", "error", "cancelled")]
+        for tid in finished[:-20]:
+            self._destroy_task(tid)
+
+    def _destroy_task(self, tid):
+        task = self._tasks.pop(tid, None)
+        if tid in self._order:
+            self._order.remove(tid)
+        if tid in self._resume_priority:
+            self._resume_priority.remove(tid)
+        w = self._task_widgets.pop(tid, None)
+        if w:
+            try:
+                w["card"].destroy()
+            except Exception:
+                pass
+        if task and task.tmpdir:
+            self._remove_dir_async(task.tmpdir)
+
+    @staticmethod
+    def _remove_dir_async(path):
+        if not path:
+            return
+        threading.Thread(target=SkyVDownloaderApp._rmtree_retry,
+                         args=(path,), daemon=True).start()
+
+    @staticmethod
+    def _rmtree_retry(path, tries=12, delay=0.25):
+        """Delete a temp dir even if yt-dlp threads still hold files open."""
+        if not path:
+            return
+        for _ in range(max(1, tries)):
+            shutil.rmtree(path, ignore_errors=True)
+            if not os.path.exists(path):
+                break
+            time.sleep(delay)
+        try:
+            parent = os.path.dirname(path)
+            if (os.path.basename(parent) == ".skyv_tmp" and os.path.isdir(parent)
+                    and not os.listdir(parent)):
+                os.rmdir(parent)
+        except OSError:
+            pass
+
+    def _cleanup_task_files_async(self, task):
+        threading.Thread(target=self._cleanup_task_files, args=(task,),
+                         kwargs={"remove_tmp": True, "remove_output": True},
+                         daemon=True).start()
+
+    # ------------------------------------------------------------------
+    # Queue scheduling & controls
+    # ------------------------------------------------------------------
+    def _running_count(self):
+        return sum(1 for task in self._tasks.values() if task.state == "running")
+
+    def _schedule(self):
+        started = False
+        while self._running_count() < MAX_CONCURRENT:
+            candidate = None
+            for tid in list(self._resume_priority):
+                task = self._tasks.get(tid)
+                if task and task.state == "queued":
+                    candidate = task
+                    self._resume_priority.remove(tid)
+                    break
+            if candidate is None:
+                for tid in self._order:
+                    task = self._tasks.get(tid)
+                    if task and task.state == "queued":
+                        candidate = task
+                        break
+            if candidate is None:
+                break
+            candidate.state = "running"
+            candidate.stage = "starting"
+            candidate.pause_event.clear()
+            candidate.cancel_event.clear()
+            candidate.percent = 0.0
+            candidate.speed_text = ""
+            candidate.eta_text = ""
+            self._render_task(candidate)
+            started = True
+            threading.Thread(target=self._worker_main, args=(candidate.tid,),
+                             daemon=True).start()
+        if started:
+            self._repack_queue()
+
+    def _on_task_action(self, tid):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        if task.state == "running":
+            self.pause_task(tid)
+        elif task.state == "paused":
+            self.resume_task(tid)
+        elif task.state in ("done", "error", "cancelled"):
+            self.remove_task(tid)
+
+    def pause_task(self, tid):
+        task = self._tasks.get(tid)
+        if not task or task.state != "running" or task.cancel_event.is_set():
+            return
+        task.pause_event.set()
+        proc = task.proc
+        if task.kind == "convert" and proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._render_task(task)
+
+    def resume_task(self, tid):
+        task = self._tasks.get(tid)
+        if not task or task.state != "paused":
+            return
+        task.pause_event.clear()
+        task.cancel_event.clear()
+        task.state = "queued"
+        task.stage = "queued"
+        task.percent = 0.0
+        if tid not in self._resume_priority:
+            self._resume_priority.append(tid)
+        self._repack_queue()
+        self._schedule()
+
+    def cancel_task(self, tid):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        if task.state == "queued":
+            task.state = "cancelled"
+            task.stage = "cancelled"
+            if tid in self._resume_priority:
+                self._resume_priority.remove(tid)
+            self._repack_queue()
+        elif task.state == "paused":
+            task.cancel_event.set()
+            self._cleanup_task_files_async(task)
+            task.state = "cancelled"
+            task.stage = "cancelled"
+            self._repack_queue()
+        elif task.state == "running":
+            task.cancel_event.set()
+            proc = task.proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            self._render_task(task)
+
+    def remove_task(self, tid):
+        task = self._tasks.get(tid)
+        if not task or task.state in ("running", "paused"):
+            return
+        self._destroy_task(tid)
+        self._repack_queue()
+
+    def _worker_main(self, tid):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        run_start = time.time()
+        outcome = None
+        error = None
+        try:
+            self._execute_task(task)
+            task.elapsed_accum += time.time() - run_start
+            if task.cancel_event.is_set():
+                raise TaskCancelled()
+            if task.pause_event.is_set():
+                raise TaskPaused()
+        except TaskPaused:
+            task.elapsed_accum += time.time() - run_start
+            outcome = "cancelled" if task.cancel_event.is_set() else "paused"
+        except (TaskCancelled, yt_dlp.utils.DownloadCancelled):
+            task.elapsed_accum += time.time() - run_start
+            outcome = "cancelled"
+        except TaskError as e:
+            task.elapsed_accum += time.time() - run_start
+            logging.error("task %s failed: %s", tid, e)
+            outcome = "error"
+            error = (e.kind, str(e))
+        except Exception as e:
+            task.elapsed_accum += time.time() - run_start
+            if task.cancel_event.is_set():
+                outcome = "cancelled"
+            elif task.pause_event.is_set():
+                outcome = "paused"
+            else:
+                logging.exception("task %s failed", tid)
+                msg = str(e)
+                logging.error("TASK_ERROR %s", msg)
+                outcome = "error"
+                error = ("drm" if "DRM" in msg.upper() else "generic", msg)
+
+        # Cleanup runs *after* the except blocks above: leaving them drops the
+        # raised exception, and gc.collect() breaks yt-dlp's traceback
+        # reference cycles that would otherwise keep its .part file handle
+        # open (Windows then refuses to delete or cleanly resume the file).
+        if outcome is not None:
+            gc.collect()
+        if outcome is None:
+            if task.tmpdir and os.path.isdir(task.tmpdir):
+                self._rmtree_retry(task.tmpdir)
+                task.tmpdir = None
+            self.ui(self._on_task_done, tid, task.output_path,
+                    task.elapsed_accum, task.meta)
+        elif outcome == "cancelled":
+            self._cleanup_task_files(task, remove_tmp=True, remove_output=True)
+            self.ui(self._on_task_cancelled, tid)
+        elif outcome == "paused":
+            if task.kind == "convert":
+                self._cleanup_task_files(task, remove_tmp=True, remove_output=True)
+            self.ui(self._on_task_paused, tid)
+        else:
+            self._cleanup_task_files(task, remove_tmp=True,
+                                     remove_output=(task.kind == "convert"))
+            self.ui(self._on_task_error, tid, error[0], error[1])
+
+    # ------------------------------------------------------------------
+    # Worker callbacks (main thread)
+    # ------------------------------------------------------------------
+    def _on_task_done(self, tid, output_path, elapsed, meta):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        task.state = "done"
+        task.stage = "done"
+        task.percent = 100.0
+        task.output_path = output_path
+        task.elapsed_accum = elapsed
+        task.meta = meta
+        self._repack_queue()
+        self._schedule()
+
+    def _on_task_paused(self, tid):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        task.state = "paused"
+        task.stage = "paused"
+        self._repack_queue()
+        self._schedule()
+
+    def _on_task_error(self, tid, kind, message):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        task.state = "error"
+        task.stage = "error"
+        task.error_kind = kind
+        task.error = message
+        self._repack_queue()
+        self._schedule()
+
+    def _on_task_cancelled(self, tid):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        task.state = "cancelled"
+        task.stage = "cancelled"
+        self._repack_queue()
+        self._schedule()
+
+    def _apply_update(self, tid, kw):
+        task = self._tasks.get(tid)
+        if not task:
+            return
+        if kw.get("title"):
+            task.title = kw["title"]
+        if kw.get("percent") is not None:
+            try:
+                task.percent = max(0.0, min(100.0, float(kw["percent"])))
+            except Exception:
+                pass
+        if "speed" in kw:
+            task.speed_text = fmt_speed(kw["speed"]) if kw.get("speed") else ""
+        if "eta" in kw:
+            eta = kw.get("eta")
+            task.eta_text = fmt_clock(eta) if isinstance(eta, (int, float)) and eta > 0 else ""
+        if kw.get("stage"):
+            task.stage = kw["stage"]
+        if task.state == "running" or task.state == "queued":
+            self._render_task(task)
+
+    # ------------------------------------------------------------------
+    # Task execution (worker thread)
+    # ------------------------------------------------------------------
+    def _emit_update(self, task, **kw):
+        now = time.time()
+        stage = kw.get("stage")
+        urgent = kw.get("urgent") or (stage is not None and stage != task.stage)
+        if not urgent and now - task.last_emit < 0.2:
+            return
+        task.last_emit = now
+        self.ui(self._apply_update, task.tid, kw)
+
+    def _check_control(self, task):
+        if task.cancel_event.is_set():
+            raise TaskCancelled()
+        if task.pause_event.is_set():
+            raise TaskPaused()
+
+    def _cleanup_task_files(self, task, remove_tmp=True, remove_output=False):
+        if remove_tmp or remove_output:
+            gc.collect()
+        if task.tmpdir and remove_tmp:
+            self._rmtree_retry(task.tmpdir)
+        if remove_output and task.output_path:
+            for attempt in range(8):
+                try:
+                    if os.path.exists(task.output_path):
+                        os.remove(task.output_path)
+                    break
+                except OSError as exc:
+                    if attempt == 7:
+                        logging.warning("could not remove partial output: %s", exc)
+                    else:
+                        time.sleep(0.2)
+
+    def _execute_task(self, task):
+        self._check_control(task)
+        if task.kind == "convert":
+            self._execute_convert(task)
+            return
+        if task.origin == "spotify" or is_spotify_url(task.input_value):
+            task.stage = "resolving"
+            self._emit_update(task, stage="resolving", urgent=True)
+            title, artist = task.spotify_meta or (None, None)
+            if not title:
+                try:
+                    tracks = spotify_tracks(task.input_value)
+                except Exception as exc:
+                    logging.warning("Spotify metadata failed: %s", exc)
+                    tracks = []
+                if not tracks:
+                    raise TaskError("spotify_not_found")
+                title, artist = tracks[0]
+                task.spotify_meta = (title, artist)
+            display = f"{title} — {artist}" if artist else title
+            self._emit_update(task, title=display, urgent=True)
+            self._check_control(task)
+            last_error = None
+            for candidate_url in self._iter_public_matches(task, title, artist):
+                self._check_control(task)
+                task.stage = "downloading"
+                try:
+                    self._execute_ytdlp(task, candidate_url, "audio",
+                                        spotify_title=title, spotify_artist=artist)
+                    return
+                except (TaskPaused, TaskCancelled, TaskError):
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    logging.warning("Spotify candidate failed (%s): %s",
+                                    candidate_url, exc)
+                    self._cleanup_task_files(task, remove_tmp=True, remove_output=True)
+                    task.tmpdir = None
+                    task.output_path = None
+                    task.percent = 0.0
+                    self._check_control(task)
+                    self._emit_update(task, stage="resolving", urgent=True)
+            if last_error is not None:
+                raise last_error
+            raise TaskError("spotify_not_found")
+        self._execute_ytdlp(task, task.input_value, task.kind)
+
+    def _iter_public_matches(self, task, title, artist):
+        main_artist = (artist or "").split(",")[0].strip()
+        query = f"{title} {main_artist}".strip()
+        self._emit_update(task, stage="resolving", urgent=True)
+        for prefix in ("ytsearch1:", "scsearch1:"):
+            self._check_control(task)
+            try:
+                opts = ydl_base_opts()
+                opts["noplaylist"] = True
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(prefix + query, download=False)
+                entries = [e for e in (info.get("entries") or []) if e] if info else []
+                if entries:
+                    e = entries[0]
+                    url = e.get("webpage_url") or e.get("url")
+                    if url:
+                        logging.info("Spotify match (%s): %s -> %s", prefix, query, url)
+                        yield url
+            except (TaskPaused, TaskCancelled):
+                raise
+            except Exception as exc:
+                logging.warning("search failed (%s): %s", prefix, exc)
+            self._check_control(task)
+
+    def _execute_ytdlp(self, task, url, effective_kind, spotify_title=None, spotify_artist=None):
+        if ffmpeg_path is None:
+            raise TaskError("ffmpeg_missing")
+        folder = task.folder
+        os.makedirs(folder, exist_ok=True)
+        if not task.tmpdir:
+            task.tmpdir = os.path.join(folder, ".skyv_tmp", f"task_{task.tid}")
+        os.makedirs(task.tmpdir, exist_ok=True)
+
+        opts = ydl_base_opts()
+        opts.update({
+            "outtmpl": "%(title).120s.%(ext)s",
+            "paths": {"home": folder, "temp": task.tmpdir},
+            "windowsfilenames": True,
+            "continuedl": True,
+            "retries": 3,
+            "fragment_retries": 3,
+            "progress_hooks": [],
+            "postprocessor_hooks": [],
+        })
+
+        title_set = [bool(task.origin == "spotify" or effective_kind == "audio" and spotify_title)]
+        if spotify_title:
+            title_set[0] = True
+
+        def hook(d):
+            if task.cancel_event.is_set():
+                raise TaskCancelled()
+            status = d.get("status")
+            if status == "downloading" and task.pause_event.is_set():
+                raise TaskPaused()
+            info = d.get("info_dict") or {}
+            if not title_set[0] and info.get("title"):
+                title_set[0] = True
+                clean = clean_display(info.get("title")) or info.get("title")
+                self._emit_update(task, title=clean, urgent=True)
+            if status == "downloading":
+                downloaded = d.get("downloaded_bytes") or 0
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                percent = None
+                if total:
+                    percent = downloaded / total * 100.0
+                else:
+                    fi, fc = d.get("fragment_index"), d.get("fragment_count")
+                    if fi and fc:
+                        percent = fi / fc * 100.0
+                self._emit_update(task, stage="downloading", percent=percent,
+                                   speed=d.get("speed"), eta=d.get("eta"))
+            elif status == "finished":
+                self._emit_update(task, stage="processing", percent=100.0,
+                                  speed=None, eta=None, urgent=True)
+
+        def pp_hook(d):
+            if d.get("status") in ("started", "processing"):
+                self._emit_update(task, stage="processing", urgent=False)
+
+        opts["progress_hooks"] = [hook]
+        opts["postprocessor_hooks"] = [pp_hook]
+
+        if effective_kind == "audio":
+            opts.update({
+                "format": "bestaudio/best",
+                "writethumbnail": True,
+                "postprocessors": [
+                    {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
+                     "preferredquality": "192"},
+                    {"key": "EmbedThumbnail"},
+                    {"key": "FFmpegMetadata"},
+                ],
+                "postprocessor_args": {"ffmpeg": ["-id3v2_version", "3"]},
+            })
+        else:
+            q = (task.quality or "").strip()
+            if q.isdigit():
+                fmt = (f"bestvideo[height<={q}][vcodec^=avc]+bestaudio[ext=m4a]"
+                       f"/bestvideo[height<={q}]+bestaudio/best[height<={q}]/best")
+            else:
+                fmt = "bestvideo+bestaudio/best"
+            opts.update({
+                "format": fmt,
+                "merge_output_format": "mp4",
+            })
+
+        self._check_control(task)
+        task.stage = "downloading"
+        self._emit_update(task, stage="downloading", urgent=True)
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            output = resolve_final_path(ydl, info, "2" if effective_kind == "audio" else "1")
+        task.output_path = output
+        self._check_control(task)
+
+        if effective_kind == "audio":
+            self._emit_update(task, stage="tagging", urgent=True)
+            if task.origin == "spotify":
+                hint = spotify_artist
+                meta_title = spotify_title or info.get("title")
+            else:
+                hint = (info.get("artist") or info.get("uploader")
+                        or info.get("channel") or info.get("creator"))
+                meta_title = info.get("title")
+                if not title_set[0] and info.get("title"):
+                    clean = clean_display(info.get("title")) or info.get("title")
+                    self._emit_update(task, title=clean, urgent=True)
+            meta = enrich_music_metadata(meta_title, hint)
+            if meta:
+                apply_mp3_tags(output, meta)
+            task.meta = meta
+
+    def _execute_convert(self, task):
+        if ffmpeg_path is None:
+            raise TaskError("ffmpeg_missing")
+        input_val = task.input_value
+        if not os.path.isfile(input_val):
+            raise TaskError("missing_file")
+        self._check_control(task)
+        has_audio, has_video, duration = probe_media(input_val)
+        if not has_audio:
+            raise TaskError("no_audio")
+        base_name = os.path.splitext(os.path.basename(input_val))[0]
+        output_audio = os.path.join(task.folder, f"{base_name}.mp3")
+        if os.path.abspath(input_val) == os.path.abspath(output_audio):
+            output_audio = os.path.join(task.folder, f"{base_name}_audio.mp3")
+        task.output_path = output_audio
+        self._emit_update(task, stage="converting", percent=0.0, urgent=True)
+
+        if has_video:
+            # One embedded cover image; seeking 1s unless the clip is short.
+            # Never add -frames:v 1 here (truncates output to ~0.05s).
+            seek = "00:00:01" if (duration is None or duration > 1) else "00:00:00"
+            cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+                   "-progress", "pipe:1", "-nostats",
+                   "-ss", seek, "-i", input_val,
+                   "-i", input_val,
+                   "-map", "0:a", "-map", "1:v:0",
+                   "-acodec", "libmp3lame", "-ab", "192k",
+                   "-id3v2_version", "3",
+                   "-disposition:v:0", "attached_pic",
+                   output_audio]
+        else:
+            cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+                   "-progress", "pipe:1", "-nostats",
+                   "-i", input_val,
+                   "-map", "0:a",
+                   "-acodec", "libmp3lame", "-ab", "192k",
+                   "-id3v2_version", "3",
+                   output_audio]
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        task.proc = proc
+        err_lines = []
+
+        def read_err():
+            try:
+                for raw_line in iter(proc.stderr.readline, b""):
+                    s = raw_line.decode("utf-8", "ignore").strip()
+                    if s:
+                        err_lines.append(s)
+                        if len(err_lines) > 40:
+                            del err_lines[:10]
+            except Exception:
+                pass
+
+        err_thread = threading.Thread(target=read_err, daemon=True)
+        err_thread.start()
+        try:
+            for raw_line in iter(proc.stdout.readline, b""):
+                if task.cancel_event.is_set():
+                    proc.terminate()
+                    raise TaskCancelled()
+                if task.pause_event.is_set():
+                    proc.terminate()
+                    raise TaskPaused()
+                line = raw_line.decode("utf-8", "ignore").strip()
+                if line.startswith("out_time_us="):
+                    try:
+                        us = int(line.split("=", 1)[1])
+                        if duration and duration > 0:
+                            pct = min(99.0, max(0.0, (us / 1_000_000.0) / duration * 100.0))
+                            self._emit_update(task, stage="converting", percent=pct)
+                    except ValueError:
+                        pass
+            proc.wait()
+        finally:
+            task.proc = None
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            try:
+                err_thread.join(timeout=1.5)
+            except Exception:
+                pass
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        if task.cancel_event.is_set():
+            raise TaskCancelled()
+        if task.pause_event.is_set():
+            raise TaskPaused()
+        if proc.returncode != 0:
+            msg = ("\n".join(err_lines) or "ffmpeg failed").encode("utf-8", "ignore")
+            raise RuntimeError(ffmpeg_error_message(msg))
+
+        self._check_control(task)
+        self._emit_update(task, stage="tagging", percent=100.0, urgent=True)
+        source_meta = enrich_music_metadata(base_name)
+        if source_meta:
+            apply_mp3_tags(output_audio, source_meta)
+            task.meta = source_meta
+
+    # ------------------------------------------------------------------
+    # Task card rendering
+    # ------------------------------------------------------------------
+    def _create_task_card(self, task):
+        card = tk.Frame(self.queue_list, bg=self.card, highlightbackground=self.border,
+                        highlightthickness=1)
+        top = tk.Frame(card, bg=self.card)
+        top.pack(fill="x", padx=12, pady=(9, 2))
+        top.grid_columnconfigure(0, weight=1)
+        title = tk.Label(top, bg=self.card, fg=self.fg, font=("Segoe UI", 10, "bold"),
+                         anchor="w")
+        title.grid(row=0, column=0, sticky="w")
+        badge = tk.Label(top, bg=self.chip_bg, fg=self.accent_soft,
+                         font=("Segoe UI", 8, "bold"), padx=7, pady=2)
+        badge.grid(row=0, column=1, padx=(8, 8))
+        action_btn = tk.Button(
+            top, font=("Segoe UI", 8, "bold"), relief="flat", bd=0, cursor="hand2",
+            bg=self.chip_bg, fg=self.fg, activebackground=self.card_hover,
+            activeforeground=self.fg, disabledforeground=self.muted, padx=10, pady=2,
+            command=lambda tid=task.tid: self._on_task_action(tid))
+        action_btn.grid(row=0, column=2, padx=(0, 4))
+        cancel_btn = tk.Button(
+            top, font=("Segoe UI", 8, "bold"), relief="flat", bd=0, cursor="hand2",
+            bg=self.danger_bg, fg="#FFB4B4", activebackground="#552734",
+            activeforeground="#FFD0D0", disabledforeground="#8C6A70",
+            padx=10, pady=2, command=lambda tid=task.tid: self.cancel_task(tid))
+        cancel_btn.grid(row=0, column=3)
+        mid = tk.Frame(card, bg=self.card)
+        mid.pack(fill="x", padx=12, pady=(2, 4))
+        status = tk.Label(mid, bg=self.card, fg=self.muted, font=("Segoe UI", 8),
+                          anchor="w")
+        status.pack(side="left", fill="x", expand=True)
+        pct = tk.Label(mid, bg=self.card, fg=self.fg, font=("Segoe UI", 8, "bold"),
+                       anchor="e", width=5)
+        pct.pack(side="right")
+        bar = ttk.Progressbar(card, mode="determinate", maximum=100,
+                              style=self.bar_style["idle"])
+        bar.pack(fill="x", padx=12, pady=(0, 10))
+        self._task_widgets[task.tid] = {
+            "card": card, "title": title, "badge": badge, "status": status,
+            "pct": pct, "bar": bar, "action": action_btn, "cancel": cancel_btn,
+        }
+
+    def _task_error_text(self, task, t):
+        kind = task.error_kind
+        if kind == "drm":
+            return t["err_drm"]
+        if kind == "missing_file":
+            return t["err_missing_file"]
+        if kind == "no_audio":
+            return t["err_no_audio"]
+        if kind == "ffmpeg_missing":
+            return t["err_ffmpeg"]
+        if kind == "spotify_not_found":
+            return t["err_spotify_nf"]
+        return shorten(task.error or "error", 85)
+
+    def _render_task(self, task):
+        w = self._task_widgets.get(task.tid)
+        if not w:
+            return
+        t = self.t()
+        title = task.title or (
+            os.path.basename(task.input_value) if task.kind == "convert"
+            else (urllib.parse.urlparse(task.input_value).netloc or "skyV"))
+        w["title"].config(text=shorten(title, 42))
+
+        if task.origin == "spotify":
+            badge = t["badge_spotify"]
+        elif task.kind == "video":
+            q = f"{task.quality}p" if task.quality else t["badge_best"]
+            badge = f"{t['badge_video']} · {q}"
+        elif task.kind == "audio":
+            badge = t["badge_audio"]
+        else:
+            badge = t["badge_convert"]
+        w["badge"].config(text=badge)
+
+        state = task.state
+        pct_value = 0.0
+        pct_text = ""
+        style = self.bar_style["idle"]
+        border = self.border
+        action_text, action_enabled, action_visible = "", True, True
+        cancel_text, cancel_enabled, cancel_visible = t["btn_cancel"], True, True
+        status_color = self.muted
+
+        if state == "queued":
+            pos = task.wait_pos
+            status = f"{t['st_waiting']} · #{pos}" if pos else t["st_waiting"]
+            pct_text = "0%"
+            pct_value = 0.0
+            action_visible = False
+        elif state == "running":
+            border = self.accent
+            status_color = self.accent_soft
+            style = self.bar_style["accent"]
+            pct_value = task.percent
+            pct_text = f"{int(round(task.percent))}%"
+            if task.cancel_event.is_set():
+                status = t["st_cancelling"]
+                status_color = self.warning
+                action_enabled = False
+                cancel_text = t["st_cancelling"]
+                cancel_enabled = False
+            elif task.stage in ("processing", "tagging"):
+                status = t["st_processing"] if task.stage == "processing" else t["st_tagging"]
+                pct_text = "100%"
+                pct_value = 100.0
+            elif task.stage in ("resolving", "searching", "starting"):
+                status = t["st_resolving"]
+                pct_text = ""
+            elif task.stage == "converting":
+                status = t["st_converting"]
+                if task.pause_event.is_set():
+                    status = t["st_pausing"]
+                    action_enabled = False
+                parts = [status]
+                if task.percent > 0:
+                    parts.append(f"{task.percent:.0f}%")
+                status = " · ".join(parts)
+            else:
+                status = t["st_pausing"] if task.pause_event.is_set() else t["st_downloading"]
+                if task.pause_event.is_set():
+                    action_enabled = False
+                parts = [status]
+                if task.percent > 0:
+                    parts.append(f"{task.percent:.1f}%")
+                if task.speed_text:
+                    parts.append(task.speed_text)
+                if task.eta_text:
+                    parts.append(f"{t['eta_prefix']} {task.eta_text}")
+                status = " · ".join(parts)
+            action_text = t["btn_pause"]
+        elif state == "paused":
+            border = self.warning
+            style = self.bar_style["paused"]
+            status = t["st_paused"]
+            status_color = self.warning
+            pct_value = task.percent
+            pct_text = f"{int(round(task.percent))}%" if task.percent > 0 else ""
+            action_text = t["btn_resume"]
+        elif state == "done":
+            border = self.success
+            style = self.bar_style["done"]
+            status = f"{t['st_done']} · {fmt_clock(task.elapsed_accum)}"
+            status_color = self.success
+            pct_value = 100.0
+            pct_text = "100%"
+            action_text = t["btn_remove"]
+            cancel_visible = False
+        elif state == "error":
+            style = self.bar_style["error"]
+            status = f"{t['st_error']} · {self._task_error_text(task, t)}"
+            status_color = self.danger
+            pct_value = task.percent
+            pct_text = "—" if task.percent <= 0 else f"{int(round(task.percent))}%"
+            action_text = t["btn_remove"]
+            cancel_visible = False
+        else:  # cancelled
+            status = t["st_cancelled"]
+            status_color = self.muted
+            pct_text = "—"
+            action_text = t["btn_remove"]
+            cancel_visible = False
+
+        w["card"].config(highlightbackground=border)
+        w["status"].config(text=shorten(status, 78), fg=status_color)
+        w["pct"].config(text=pct_text)
+        w["bar"].config(style=style, value=pct_value)
+        w["action"].config(text=action_text, state=tk.NORMAL if action_enabled else tk.DISABLED)
+        if action_visible:
+            w["action"].grid()
+        else:
+            w["action"].grid_remove()
+        w["cancel"].config(text=cancel_text,
+                           state=tk.NORMAL if cancel_enabled else tk.DISABLED)
+        if cancel_visible:
+            w["cancel"].grid()
+        else:
+            w["cancel"].grid_remove()
+
+    def _ordered_task_ids(self):
+        order = [tid for tid in self._order if tid in self._tasks]
+        running = [tid for tid in order if self._tasks[tid].state == "running"]
+        paused = [tid for tid in order if self._tasks[tid].state == "paused"]
+        # Resumed tasks jump ahead of regular waiting tasks in _schedule(), so
+        # show them first (and number them) to keep the UI order truthful.
+        queued = [tid for tid in self._resume_priority
+                  if tid in self._tasks and self._tasks[tid].state == "queued"]
+        priority_set = set(queued)
+        queued.extend(tid for tid in order
+                      if self._tasks[tid].state == "queued" and tid not in priority_set)
+        finished = [tid for tid in order
+                    if self._tasks[tid].state in ("done", "error", "cancelled")]
+        return running + paused + queued + finished
+
+    def _update_queue_header(self):
+        t = self.t()
+        tasks = list(self._tasks.values())
+        running = sum(1 for x in tasks if x.state == "running")
+        paused = sum(1 for x in tasks if x.state == "paused")
+        waiting = sum(1 for x in tasks if x.state == "queued")
+        parts = [f"{t['q_active']} {running}/{MAX_CONCURRENT}"]
+        if paused:
+            parts.append(f"{t['q_paused']} {paused}")
+        if waiting:
+            parts.append(f"{t['q_waiting']} {waiting}")
+        self.queue_counts_lbl.config(text="  ·  ".join(parts))
+
+    def _repack_queue(self):
+        ordered = self._ordered_task_ids()
+        wait_pos = 0
+        for tid in ordered:
+            task = self._tasks[tid]
+            if task.state == "queued":
+                wait_pos += 1
+                task.wait_pos = wait_pos
+            else:
+                task.wait_pos = 0
+        if not ordered:
+            self.empty_lbl.pack(pady=80)
+        else:
+            self.empty_lbl.pack_forget()
+            for tid in ordered:
+                w = self._task_widgets.get(tid)
+                if w:
+                    w["card"].pack_forget()
+            for tid in ordered:
+                w = self._task_widgets.get(tid)
+                if w:
+                    w["card"].pack(fill="x", padx=8, pady=4)
+        for tid in ordered:
+            self._render_task(self._tasks[tid])
+        self._update_queue_header()
+        try:
+            self.queue_list.update_idletasks()
+            self.queue_canvas.configure(scrollregion=self.queue_canvas.bbox("all"))
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Auto-update (background — never blocks the UI)
+    # ------------------------------------------------------------------
+    def _start_update_check(self):
+        self._update_check_job = None
+        if self._closing:
+            return
+        threading.Thread(target=self._update_check_worker, daemon=True).start()
+
+    def _update_check_worker(self):
+        info = check_for_update()
+        self.ui(self._on_update_info, info)
+
+    def _on_update_info(self, info):
+        if not info or self._closing:
+            return
+        latest, asset_url = info
+        t = self.t()
+        if not messagebox.askyesno(t["update_title"],
+                                   t["update_available"].format(v=latest),
+                                   parent=self.root):
+            return
+        self._show_update_dialog(t)
+        threading.Thread(target=self._update_install_worker,
+                         args=(asset_url,), daemon=True).start()
+
+    def _show_update_dialog(self, t):
+        try:
+            dlg = tk.Toplevel(self.root)
+            dlg.title(t["update_title"])
+            dlg.configure(bg=self.panel)
+            dlg.resizable(False, False)
+            dlg.transient(self.root)
+            tk.Label(dlg, text=t["update_downloading"], font=("Segoe UI", 10),
+                     bg=self.panel, fg=self.fg).pack(padx=22, pady=(16, 8))
+            bar = ttk.Progressbar(dlg, mode="indeterminate", length=340, maximum=100)
+            bar.pack(padx=22, pady=(0, 10))
+            bar.start(12)
+            lbl = tk.Label(dlg, text="", font=("Segoe UI", 8),
+                           bg=self.panel, fg=self.muted)
+            lbl.pack(padx=22, pady=(0, 14))
+            dlg.update_idletasks()
+            try:
+                x = self.root.winfo_rootx() + (self.root.winfo_width() - dlg.winfo_reqwidth()) // 2
+                y = self.root.winfo_rooty() + (self.root.winfo_height() - dlg.winfo_reqheight()) // 3
+                dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+            except Exception:
+                pass
+            self._update_dialog = dlg
+            self._update_bar = bar
+            self._update_lbl = lbl
+        except Exception as exc:
+            logging.warning("update dialog failed: %s", exc)
+
+    def _on_update_progress(self, done, total):
+        bar = self._update_bar
+        if bar is None:
+            return
+        try:
+            if total:
+                pct = max(0.0, min(100.0, done / total * 100.0))
+                if str(bar.cget("mode")) != "determinate":
+                    bar.stop()
+                    bar.configure(mode="determinate")
+                bar.configure(value=pct)
+                self._update_lbl.config(
+                    text=f"{done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB")
+            else:
+                self._update_lbl.config(text=f"{done / (1024 * 1024):.1f} MB")
+        except Exception:
+            pass
+
+    def _update_install_worker(self, asset_url):
+        ok = install_update(asset_url,
+                            progress=lambda d, tot: self.ui(self._on_update_progress, d, tot))
+        self.ui(self._on_update_result, ok)
+
+    def _destroy_update_dialog(self):
+        dlg = self._update_dialog
+        self._update_dialog = None
+        self._update_bar = None
+        self._update_lbl = None
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+
+    def _on_update_result(self, ok):
+        self._destroy_update_dialog()
+        if self._closing:
+            return
+        t = self.t()
+        if ok:
+            messagebox.showinfo(t["update_title"], t["update_installed"],
+                                parent=self.root)
+            self._save_settings()
+            self._shutdown_ui()
+        else:
+            messagebox.showerror(t["update_title"], t["update_failed"],
+                                 parent=self.root)
+
+    # ------------------------------------------------------------------
+    # Closing
+    # ------------------------------------------------------------------
+    def _shutdown_ui(self):
+        self._closing = True
+        for attr in ("_poll_job", "_update_check_job"):
+            job = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def on_close(self):
+        if self._closing:
+            return
+        if self._update_dialog is not None:
+            t = self.t()
+            messagebox.showinfo(t["update_title"], t["update_downloading"],
+                                parent=self.root)
+            return
+        active = [x for x in self._tasks.values()
+                  if x.state in ("running", "queued", "paused")]
+        if active:
+            t = self.t()
+            if not messagebox.askyesno(t["exit_title"],
+                                       t["exit_ask"].format(n=len(active))):
+                return
+            for task in active:
+                task.cancel_event.set()
+                proc = task.proc
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+        self._save_settings()
+        self._shutdown_ui()
+
+
+# ---------------------------------------------------------------------------
+# 9. Single-instance mutex + entry point
+# ---------------------------------------------------------------------------
+_SINGLE_INSTANCE_MUTEX = None
+_WINDOW_TITLE = "skyV"
+_ERROR_ALREADY_EXISTS = 183
+
+
+def ensure_single_instance():
+    """Allow only one skyV instance; focus the existing window instead."""
+    global _SINGLE_INSTANCE_MUTEX
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        _SINGLE_INSTANCE_MUTEX = kernel32.CreateMutexW(
+            None, False, r"Local\skyV_single_instance_v3")
+        if ctypes.get_last_error() != _ERROR_ALREADY_EXISTS:
+            return True
+
+        logging.info("second instance refused — skyV is already open")
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+        user32.FindWindowW.restype = ctypes.c_void_p
+        user32.IsIconic.argtypes = (ctypes.c_void_p,)
+        user32.ShowWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        user32.SetForegroundWindow.argtypes = (ctypes.c_void_p,)
+        user32.FlashWindow.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        hwnd = user32.FindWindowW(None, _WINDOW_TITLE)
+        if hwnd:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)
+            if not user32.SetForegroundWindow(hwnd):
+                user32.FlashWindow(hwnd, True)
+        return False
+    except Exception as e:
+        logging.warning("single-instance check failed: %s", e)
+        return True
+
+
+if __name__ == "__main__":
+    cleanup_old_update()
     if not ensure_single_instance():
         sys.exit(0)
-    if getattr(sys, "frozen", False):
-        update_info = check_for_update()
-        if update_info:
-            latest_version, asset_url = update_info
-            if messagebox.askyesno(
-                    "skyV",
-                    "A new version (" + latest_version + ") is available.\nUpdate now?"):
-                if install_update(asset_url):
-                    messagebox.showinfo(
-                        "skyV",
-                        "Update installed. The application will restart.")
-                    # Exit the current process so the new version is
-                    # used on the next start.
-                    os._exit(0)
-                else:
-                    messagebox.showerror(
-                        "skyV",
-                        "Failed to download or install the update.")
     root = tk.Tk()
     app = SkyVDownloaderApp(root)
     root.mainloop()
