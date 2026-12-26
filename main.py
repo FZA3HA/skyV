@@ -1549,17 +1549,25 @@ class SkyVDownloaderApp:
         footer.grid(row=2, column=0, sticky="ew")
         footer_inner = tk.Frame(footer, bg=self.header_bg)
         footer_inner.pack(fill="x", padx=18, pady=6)
+        # Footer in three zones: version at the start side, the contact pill
+        # centered, and "Created by FZA3HA" at the end side.
         self.footer_brand = tk.Label(
-            footer_inner, text=f"skyV v{APP_VERSION}  ·  Created by FZA3HA",
+            footer_inner, text=f"skyV v{APP_VERSION}",
             font=("Segoe UI", 8), bg=self.header_bg, fg=self.MUTED)
         self.footer_brand.pack(side=_start)
+        self.footer_created = tk.Label(
+            footer_inner, text="Created by FZA3HA",
+            font=("Segoe UI", 8), bg=self.header_bg, fg=self.MUTED)
+        self.footer_created.pack(side=_end)
+        _footer_center = tk.Frame(footer_inner, bg=self.header_bg)
+        _footer_center.pack(side=_start, fill="x", expand=True)
         # Luxurious gold pill link: thin accent border, BTN fill, accent text.
         # Hover fills it with the accent (white-on-gold/brown text), no underline.
         self.contact_lbl = tk.Label(
-            footer_inner, font=("Segoe UI", 9, "bold"), bg=self.BTN,
+            _footer_center, font=("Segoe UI", 9, "bold"), bg=self.BTN,
             fg=self.accent, highlightbackground=self.accent, highlightthickness=1,
             padx=14, pady=3, cursor="hand2")
-        self.contact_lbl.pack(side=_end)
+        self.contact_lbl.pack(anchor="center")
         self.contact_lbl.bind("<Button-1>", lambda e: self.open_contact_link())
         self.contact_lbl.bind("<Enter>", lambda e: self.contact_lbl.configure(
             bg=self.accent, fg=theme.ON_ACCENT, highlightbackground=self.accent))
