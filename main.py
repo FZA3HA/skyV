@@ -130,7 +130,7 @@ class YDLLogger:
 # ---------------------------------------------------------------------------
 # 3. General helpers
 # ---------------------------------------------------------------------------
-APP_VERSION = "3.1.0"
+APP_VERSION = "2.0.0"
 GITHUB_REPO = "FZA3HA/skyV"
 UPDATE_ASSET = "skyV.exe"
 _GITHUB_API = "https://api.github.com/repos/" + GITHUB_REPO

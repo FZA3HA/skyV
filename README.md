@@ -2,7 +2,7 @@
 
 نظام احترافي لتحميل وتحويل الوسائط الرقمية (فيديو / صوت) — واجهة Tkinter عصرية + yt-dlp.
 
-**أحدث إصدار:** [skyV v3.1.0](https://github.com/FZA3HA/skyV/releases/latest)
+**أحدث إصدار:** [skyV v2.0.0](https://github.com/FZA3HA/skyV/releases/latest)
 
 ## المميزات
 
@@ -67,13 +67,13 @@ python -m PyInstaller --noconfirm --clean skyV.spec --distpath dist --workpath b
 
 عند تشغيل نسخة exe (frozen) وبعد ظهور الواجهة يتحقق التطبيق في الخلفية من **أحدث
 إصدار منشور** في مستودع `FZA3HA/skyV` على GitHub (‏`/releases/latest`) ويقارنه
-بـ `APP_VERSION` في `main.py` (الحالي `3.1.0`):
+بـ `APP_VERSION` في `main.py` (الحالي `2.0.0`):
 
 - إذا وُجد إصدار أحدث يعرض رسالة تأكيد؛ عند الموافقة ينزّل الأصل `skyV.exe`
   مع نافذة تقدّم، ثم يستبدل الملف الحالي (يُعاد تسمية القديم إلى `skyV.exe.old`
   ويُحذف عند التشغيل التالي)، ويغلق التطبيق لتشغيل النسخة الجديدة.
 - النشر يتطلب إصدارًا (Release) غير مسوّدة (not draft) وليس prerelease، بوسم
-  يحمل رقماً أحدث (مثل `skyV_v3.1.0`) ومعه أصل باسم `skyV.exe`.
+  يحمل رقماً أحدث (مثل `skyV_v2.0.0`) ومعه أصل باسم `skyV.exe`.
 
 ## استكشاف الأخطاء
 
