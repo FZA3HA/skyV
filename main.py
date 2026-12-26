@@ -1338,9 +1338,17 @@ class SkyVDownloaderApp:
         self.root.configure(bg=self.bg)
         self.root.grid_rowconfigure(1, weight=1)
         self.root.grid_columnconfigure(0, weight=1)
-        # Background canvas for the animated aurora/3D scene.
+        # Background canvas (flat theme.BG). Placed later in _start_bg_scene().
         self.bg_canvas = tk.Canvas(self.root, bg=self.bg, highlightthickness=0, bd=0)
-        # It is placed later in _start_bg_scene().
+
+        # Language direction for the whole UI: Arabic mirrors everything
+        # (starts from the right), English is the exact opposite (from left).
+        _ar = self.lang == "ar"
+        _start = "right" if _ar else "left"
+        _end = "left" if _ar else "right"
+        _a_start = "e" if _ar else "w"
+        _a_end = "w" if _ar else "e"
+        _pad_after = (10, 0) if _ar else (0, 10)
 
         # ---------------- Header ----------------
         header = tk.Frame(self.root, bg=self.header_bg)
@@ -1349,30 +1357,30 @@ class SkyVDownloaderApp:
         header_inner.pack(fill="x", padx=18, pady=10)
 
         if self._logo_photo is not None:
-            tk.Label(header_inner, image=self._logo_photo, bg=self.header_bg).pack(side="left", padx=(0, 10))
+            tk.Label(header_inner, image=self._logo_photo, bg=self.header_bg).pack(side=_start, padx=_pad_after)
         brand = tk.Frame(header_inner, bg=self.header_bg)
-        brand.pack(side="left")
+        brand.pack(side=_start)
         tk.Label(brand, text="skyV", font=("Segoe UI", 16, "bold"),
-                 bg=self.header_bg, fg=self.TEXT).pack(anchor="w")
+                 bg=self.header_bg, fg=self.TEXT).pack(anchor=_a_start)
         self.brand_sub = tk.Label(brand, font=("Segoe UI", 8),
                                   bg=self.header_bg, fg=self.MUTED)
-        self.brand_sub.pack(anchor="w")
+        self.brand_sub.pack(anchor=_a_start)
 
         self.theme_btn = theme.Button3D(
             header_inner, text="☾" if self._theme_mode == "light" else "☀",
             command=self.toggle_theme, color=self.MUTED, width=40, height=32,
             bg=self.header_bg, font=("Segoe UI", 11, "bold"))
-        self.theme_btn.pack(side="right", padx=(8, 0))
+        self.theme_btn.pack(side=_end, padx=(0, 8) if _ar else (8, 0))
 
         self.lang_btns = {}
         lang_box = tk.Frame(header_inner, bg=self.header_bg)
-        lang_box.pack(side="right", padx=(0, 10))
+        lang_box.pack(side=_end, padx=(10, 0) if _ar else (0, 10))
         for code, label in (("ar", "عربي"), ("en", "EN")):
             b = theme.Button3D(
                 lang_box, text=label, command=lambda c=code: self.set_language(c),
                 color=self.MUTED, width=50, height=32,
                 bg=self.header_bg, font=("Segoe UI", 9, "bold"))
-            b.pack(side="left", padx=(0, 4))
+            b.pack(side=_start, padx=(4, 0) if _ar else (0, 4))
             self.lang_btns[code] = b
         self._style_lang_buttons()
 
@@ -1383,20 +1391,22 @@ class SkyVDownloaderApp:
         main.grid_columnconfigure(0, weight=5, uniform="cols")
         main.grid_columnconfigure(1, weight=7, uniform="cols")
 
-        # ----- Left: new download form -----
+        # ----- New-download form (start side) + queue (end side) -----
+        _form_col = 1 if _ar else 0
+        _queue_col = 0 if _ar else 1
         self.form_panel = tk.Frame(main, bg=self.PANEL, highlightbackground=self.LINE,
                                    highlightthickness=1)
-        self.form_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        self.form_panel.grid(row=0, column=_form_col, sticky="nsew", padx=(8, 0) if _ar else (0, 8))
         body = tk.Frame(self.form_panel, bg=self.PANEL)
         body.pack(fill="both", expand=True, padx=16, pady=14)
 
         self.form_title_lbl = tk.Label(body, font=("Segoe UI", 13, "bold"),
                                        bg=self.PANEL, fg=self.TEXT)
-        self.form_title_lbl.pack(anchor="w")
+        self.form_title_lbl.pack(anchor=_a_start)
 
         self.url_title_lbl = tk.Label(body, font=("Segoe UI", 9, "bold"),
                                       bg=self.PANEL, fg=self.MUTED)
-        self.url_title_lbl.pack(anchor="w", pady=(14, 4))
+        self.url_title_lbl.pack(anchor=_a_start, pady=(14, 4))
 
         self.input_box = tk.Frame(body, bg=self.input_bg, highlightbackground=self.input_border,
                                   highlightthickness=1)
@@ -1406,7 +1416,7 @@ class SkyVDownloaderApp:
         self.url_entry = tk.Entry(self.input_box, textvariable=self.url_var,
                                   font=("Segoe UI", 10), bg=self.input_bg, fg=self.TEXT,
                                   insertbackground=self.TEXT, relief="flat", bd=0)
-        self.url_entry.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        self.url_entry.pack(side=_start, fill="x", expand=True, padx=10, pady=8)
         self.url_entry.bind("<Control-v>", self.paste_from_keyboard)
         self.url_entry.bind("<Control-V>", self.paste_from_keyboard)
         self.action_btn = theme.Button3D(
@@ -1414,11 +1424,11 @@ class SkyVDownloaderApp:
             command=self.perform_input_action,
             color=self.accent, width=100, height=32,
             bg=self.chip_bg, font=("Segoe UI", 8, "bold"))
-        self.action_btn.pack(side="right", padx=6, pady=5)
+        self.action_btn.pack(side=_end, padx=6, pady=5)
 
         self.type_title_lbl = tk.Label(body, font=("Segoe UI", 9, "bold"),
                                        bg=self.PANEL, fg=self.MUTED)
-        self.type_title_lbl.pack(anchor="w", pady=(14, 4))
+        self.type_title_lbl.pack(anchor=_a_start, pady=(14, 4))
 
         mode_row = tk.Frame(body, bg=self.PANEL)
         mode_row.pack(fill="x")
@@ -1431,7 +1441,8 @@ class SkyVDownloaderApp:
                 command=lambda m=mode: self.set_mode(m),
                 color=self.accent, width=0, height=32,
                 bg=self.PANEL, font=("Segoe UI", 9, "bold"))
-            b.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 4, 0))
+            _col = (2 - i) if _ar else i
+            b.grid(row=0, column=_col, sticky="ew", padx=(4, 0) if _col > 0 else (0, 0))
             self.mode_btns[mode] = b
         # Set initial selection to video mode
         self.mode_btns["video"].set_color(self.accent)
@@ -1441,14 +1452,14 @@ class SkyVDownloaderApp:
         qrow.pack(fill="x", pady=(12, 0))
         self.quality_lbl = tk.Label(qrow, font=("Segoe UI", 9, "bold"),
                                     bg=self.PANEL, fg=self.MUTED)
-        self.quality_lbl.pack(side="left")
+        self.quality_lbl.pack(side=_start)
         self.quality_combo = ttk.Combobox(qrow, state="readonly", width=18,
                                           font=("Segoe UI", 9), style="Dark.TCombobox")
-        self.quality_combo.pack(side="right")
+        self.quality_combo.pack(side=_end)
 
         self.folder_lbl = tk.Label(body, font=("Segoe UI", 9, "bold"),
                                    bg=self.PANEL, fg=self.MUTED)
-        self.folder_lbl.pack(anchor="w", pady=(12, 4))
+        self.folder_lbl.pack(anchor=_a_start, pady=(12, 4))
         folder_row = tk.Frame(body, bg=self.input_bg, highlightbackground=self.input_border,
                               highlightthickness=1)
         folder_row.pack(fill="x")
@@ -1464,13 +1475,13 @@ class SkyVDownloaderApp:
                                      font=("Segoe UI", 9), bg=self.input_bg, fg=self.TEXT,
                                      readonlybackground=self.input_bg, relief="flat",
                                      bd=0, state="readonly")
-        self.folder_entry.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        self.folder_entry.pack(side=_start, fill="x", expand=True, padx=10, pady=8)
         self.change_folder_btn = theme.Button3D(
             folder_row, text=self.texts[self.lang].get("change_btn", "Change"),
             command=self.choose_folder,
             color=self.MUTED, width=80, height=32,
             bg=self.chip_bg, font=("Segoe UI", 8, "bold"))
-        self.change_folder_btn.pack(side="right", padx=6, pady=5)
+        self.change_folder_btn.pack(side=_end, padx=6, pady=5)
 
         self.open_after_var = tk.BooleanVar(value=self._open_after)
         self.open_after_cb = tk.Checkbutton(
@@ -1480,7 +1491,7 @@ class SkyVDownloaderApp:
             bg=self.PANEL, fg=self.TEXT, selectcolor=self.FIELD,
             font=("Segoe UI", 9), relief="flat", bd=0, cursor="hand2",
             highlightthickness=0)
-        self.open_after_cb.pack(anchor="w", pady=(6, 0))
+        self.open_after_cb.pack(anchor=_a_start, pady=(6, 0))
 
         self.add_btn = theme.Button3D(
             body, text=self.texts[self.lang].get("add_btn", "＋  إضافة إلى قائمة الانتظار"),
@@ -1490,27 +1501,29 @@ class SkyVDownloaderApp:
         self.add_btn.pack(fill="x", pady=(16, 0), ipady=0)
 
         self.form_msg_lbl = tk.Label(body, font=("Segoe UI", 9), bg=self.PANEL,
-                                     fg=self.MUTED, anchor="w", justify="left",
+                                     fg=self.MUTED, anchor=_a_start,
+                                     justify="right" if _ar else "left",
                                      wraplength=360)
         self.form_msg_lbl.pack(fill="x", pady=(8, 0))
 
         self.tips_lbl = tk.Label(body, font=("Segoe UI", 8), bg=self.PANEL,
-                                 fg=self.MUTED, anchor="sw", justify="left",
+                                 fg=self.MUTED, anchor=("se" if _ar else "sw"),
+                                 justify="right" if _ar else "left",
                                  wraplength=360)
         self.tips_lbl.pack(side="bottom", fill="x", pady=(10, 0))
 
-        # ----- Right: download queue -----
+        # ----- Download queue (end side) -----
         self.queue_panel = tk.Frame(main, bg=self.PANEL, highlightbackground=self.LINE,
                                     highlightthickness=1)
-        self.queue_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        self.queue_panel.grid(row=0, column=_queue_col, sticky="nsew", padx=(0, 8) if _ar else (8, 0))
         qhead = tk.Frame(self.queue_panel, bg=self.PANEL)
         qhead.pack(fill="x", padx=16, pady=(14, 8))
         self.queue_title_lbl = tk.Label(qhead, font=("Segoe UI", 13, "bold"),
                                         bg=self.PANEL, fg=self.TEXT)
-        self.queue_title_lbl.pack(side="left")
+        self.queue_title_lbl.pack(side=_start)
         self.queue_counts_lbl = tk.Label(qhead, font=("Segoe UI", 8),
                                          bg=self.PANEL, fg=self.MUTED)
-        self.queue_counts_lbl.pack(side="right")
+        self.queue_counts_lbl.pack(side=_end)
 
         qwrap = tk.Frame(self.queue_panel, bg=self.PANEL)
         qwrap.pack(fill="both", expand=True, padx=(8, 4), pady=(0, 10))
@@ -1519,8 +1532,8 @@ class SkyVDownloaderApp:
                                           command=self.queue_canvas.yview,
                                           style="Sky.Vertical.TScrollbar")
         self.queue_canvas.configure(yscrollcommand=self.queue_scroll.set)
-        self.queue_scroll.pack(side="right", fill="y")
-        self.queue_canvas.pack(side="left", fill="both", expand=True)
+        self.queue_scroll.pack(side=_end, fill="y")
+        self.queue_canvas.pack(side=_start, fill="both", expand=True)
         self.queue_list = tk.Frame(self.queue_canvas, bg=self.PANEL)
         self.queue_window = self.queue_canvas.create_window((0, 0), window=self.queue_list,
                                                              anchor="nw")
@@ -1539,14 +1552,14 @@ class SkyVDownloaderApp:
         self.footer_brand = tk.Label(
             footer_inner, text=f"skyV v{APP_VERSION}  ·  Created by FZA3HA",
             font=("Segoe UI", 8), bg=self.header_bg, fg=self.MUTED)
-        self.footer_brand.pack(side="left")
+        self.footer_brand.pack(side=_start)
         # Luxurious gold pill link: thin accent border, BTN fill, accent text.
         # Hover fills it with the accent (white-on-gold/brown text), no underline.
         self.contact_lbl = tk.Label(
             footer_inner, font=("Segoe UI", 9, "bold"), bg=self.BTN,
             fg=self.accent, highlightbackground=self.accent, highlightthickness=1,
             padx=14, pady=3, cursor="hand2")
-        self.contact_lbl.pack(side="right")
+        self.contact_lbl.pack(side=_end)
         self.contact_lbl.bind("<Button-1>", lambda e: self.open_contact_link())
         self.contact_lbl.bind("<Enter>", lambda e: self.contact_lbl.configure(
             bg=self.accent, fg=theme.ON_ACCENT, highlightbackground=self.accent))
@@ -1647,9 +1660,32 @@ class SkyVDownloaderApp:
     def set_language(self, code):
         if code not in self.texts or code == self.lang:
             return
+        # Preserve typed values across the rebuild (StringVars are recreated).
+        _url_text = self.url_var.get() if hasattr(self, "url_var") else ""
+        _folder_text = self.folder_var.get() if hasattr(self, "folder_var") else ""
         self.lang = code
+        # Rebuild the whole UI so layout direction mirrors correctly:
+        # Arabic = RTL (form/counts start from the right), English = LTR.
+        for _child in list(self.root.winfo_children()):
+            _child.destroy()
+        self._task_widgets.clear()
+        self._create_widgets()
+        self._start_bg_scene()
+        try:
+            self.url_var.set(_url_text)
+        except Exception:
+            pass
+        try:
+            self.folder_var.set(_folder_text)
+        except Exception:
+            pass
+        for _tid in self._ordered_task_ids():
+            _task = self._tasks[_tid]
+            self._create_task_card(_task)
+            self._render_task(_task)
         self._style_lang_buttons()
         self.update_ui_language()
+        self._save_settings()
 
     def update_ui_language(self):
         t = self.t()
@@ -2599,33 +2635,38 @@ class SkyVDownloaderApp:
                         highlightthickness=1)
         top = tk.Frame(card, bg=self.FIELD)
         top.pack(fill="x", padx=12, pady=(9, 2))
-        top.grid_columnconfigure(0, weight=1)
+        _ar = self.lang == "ar"
+        _tc = 3 if _ar else 0   # title column (start side)
+        _bc = 2 if _ar else 1   # badge
+        _ac = 1 if _ar else 2   # action
+        _cc = 0 if _ar else 3   # cancel (end side)
+        top.grid_columnconfigure(_tc, weight=1)
         title = tk.Label(top, bg=self.FIELD, fg=self.TEXT, font=("Segoe UI", 10, "bold"),
-                         anchor="w")
-        title.grid(row=0, column=0, sticky="w")
+                         anchor="e" if _ar else "w")
+        title.grid(row=0, column=_tc, sticky="e" if _ar else "w")
         badge = tk.Label(top, bg=self.chip_bg, fg=self.accent_soft,
                          font=("Segoe UI", 8, "bold"), padx=7, pady=2)
-        badge.grid(row=0, column=1, padx=(8, 8))
+        badge.grid(row=0, column=_bc, padx=(8, 8))
         action_btn = tk.Button(
             top, font=("Segoe UI", 8, "bold"), relief="flat", bd=0, cursor="hand2",
             bg=self.chip_bg, fg=self.TEXT, activebackground=self.FIELD_hover,
             activeforeground=self.TEXT, disabledforeground=self.MUTED, padx=10, pady=2,
             command=lambda tid=task.tid: self._on_task_action(tid))
-        action_btn.grid(row=0, column=2, padx=(0, 4))
+        action_btn.grid(row=0, column=_ac, padx=(4, 0) if _ar else (0, 4))
         cancel_btn = tk.Button(
             top, font=("Segoe UI", 8, "bold"), relief="flat", bd=0, cursor="hand2",
             bg=self.danger_bg, fg=theme.TEXT, activebackground=theme.RED,
             activeforeground=theme.ON_ACCENT, disabledforeground=self.MUTED,
             padx=10, pady=2, command=lambda tid=task.tid: self.cancel_task(tid))
-        cancel_btn.grid(row=0, column=3)
+        cancel_btn.grid(row=0, column=_cc)
         mid = tk.Frame(card, bg=self.FIELD)
         mid.pack(fill="x", padx=12, pady=(2, 4))
         status = tk.Label(mid, bg=self.FIELD, fg=self.MUTED, font=("Segoe UI", 8),
-                          anchor="w")
-        status.pack(side="left", fill="x", expand=True)
+                          anchor="e" if _ar else "w")
+        status.pack(side="right" if _ar else "left", fill="x", expand=True)
         pct = tk.Label(mid, bg=self.FIELD, fg=self.TEXT, font=("Segoe UI", 8, "bold"),
-                       anchor="e", width=5)
-        pct.pack(side="right")
+                       anchor="w" if _ar else "e", width=5)
+        pct.pack(side="left" if _ar else "right")
         bar = ttk.Progressbar(card, mode="determinate", maximum=100,
                               style=self.bar_style["idle"])
         bar.pack(fill="x", padx=12, pady=(0, 10))
