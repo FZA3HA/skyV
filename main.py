@@ -642,8 +642,31 @@ def _version_key(version):
     return tuple(int(p) for p in version.split("."))
 
 
+def _asset_epoch(asset):
+    """Epoch seconds of a release asset's updated_at (0 if unparsable)."""
+    raw = (asset or {}).get("updated_at") or ""
+    try:
+        from datetime import datetime, timezone
+        return int(datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ")
+                   .replace(tzinfo=timezone.utc).timestamp())
+    except Exception:
+        return 0
+
+
+def _exe_mtime():
+    try:
+        return int(os.path.getmtime(sys.executable))
+    except Exception:
+        return 0
+
+
 def check_for_update():
-    """Return (latest_version, asset_url) if a newer release exists, else None."""
+    """Return (latest_version, asset_url, asset_epoch) if an update is
+    available for the installed build, else None.
+
+    An update is available when the release version is newer, OR when the
+    release asset was uploaded after this exe was built/installed (same
+    version number, replaced asset)."""
     try:
         req = urllib.request.Request(
             _GITHUB_API + "/releases/latest",
@@ -658,11 +681,14 @@ def check_for_update():
     if not m:
         return None
     latest = m.group(1)
-    if _version_key(latest) <= _version_key(APP_VERSION):
-        return None
     for asset in data.get("assets", []):
         if asset.get("name") == UPDATE_ASSET:
-            return (latest, asset["browser_download_url"])
+            epoch = _asset_epoch(asset)
+            version_newer = _version_key(latest) > _version_key(APP_VERSION)
+            asset_newer = bool(getattr(sys, "frozen", False)) and epoch > _exe_mtime() > 0
+            if version_newer or asset_newer:
+                return (latest, asset["browser_download_url"], epoch)
+            return None
     return None
 
 
@@ -828,7 +854,14 @@ class SkyVDownloaderApp:
         self._update_lbl = None
         self._poll_job = None
         self._update_check_job = None
+        self._upd_seen = 0
+        self._upd_blocked = False
+        self._upd_info = None
         saved_settings = self._load_settings()
+        try:
+            self._upd_seen = int(saved_settings.get("upd_seen") or 0)
+        except Exception:
+            self._upd_seen = 0
         if saved_settings.get("lang") in ("ar", "en"):
             self.lang = saved_settings["lang"]
         self._open_after = bool(saved_settings.get("open_after", False))
@@ -936,6 +969,8 @@ class SkyVDownloaderApp:
                 "update_downloading": "جاري تنزيل التحديث...",
                 "update_installed": "تم تثبيت التحديث. أعد فتح skyV لاستخدام الإصدار الجديد.",
                 "update_failed": "تعذر تنزيل التحديث أو تثبيته.",
+                "update_blocked": "يوجد تحديث أحدث على الجهاز. التحميل والتحويل متوقفان حتى تحديث التطبيق.\nهل تريد التحديث الآن؟",
+                "update_blocked_short": "التحميل والتحويل متوقفان — حدّث التطبيق أولًا (الأيقونة فوق).",
             },
             "en": {
                 "subtitle": "Media downloader & converter — done right",
@@ -1021,6 +1056,8 @@ class SkyVDownloaderApp:
                 "update_downloading": "Downloading update...",
                 "update_installed": "Update installed. Open skyV again to use the new version.",
                 "update_failed": "Failed to download or install the update.",
+                "update_blocked": "A newer update is available. Downloads and conversions are paused until you update the app.\nUpdate now?",
+                "update_blocked_short": "Downloads and conversions are blocked — update the app first (icon above).",
             },
         }
 
@@ -1053,6 +1090,7 @@ class SkyVDownloaderApp:
             data["lang"] = self.lang
             data["theme_mode"] = getattr(self, "_theme_mode", theme.get_theme_mode())
             data["open_after"] = bool(getattr(self, "_open_after", False))
+            data["upd_seen"] = int(getattr(self, "_upd_seen", 0) or 0)
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as exc:
@@ -1383,6 +1421,15 @@ class SkyVDownloaderApp:
             b.pack(side=_start, padx=(4, 0) if _ar else (0, 4))
             self.lang_btns[code] = b
         self._style_lang_buttons()
+
+        # Update icon next to the language buttons: only packed when an
+        # update is available (see _show_update_icon). Not packed here.
+        self.update_btn = theme.Button3D(
+            header_inner, text="⬇", command=self._on_update_icon,
+            color=self.accent, width=40, height=32,
+            bg=self.header_bg, font=("Segoe UI", 11, "bold"))
+        if getattr(self, "_upd_info", None):
+            self._show_update_icon()
 
         # ---------------- Main area ----------------
         main = tk.Frame(self.root, bg=self.bg)
@@ -1896,6 +1943,10 @@ class SkyVDownloaderApp:
     # Adding tasks
     # ------------------------------------------------------------------
     def add_to_queue(self):
+        if getattr(self, "_upd_blocked", False):
+            self.set_form_msg("update_blocked_short", color=self.danger)
+            self._show_update_icon()
+            return
         text = self.url_var.get().strip()
         if (self._fetch_job is not None and text.startswith(("http://", "https://"))
                 and self._fetch_url == text):
@@ -2903,18 +2954,55 @@ class SkyVDownloaderApp:
         info = check_for_update()
         self.ui(self._on_update_info, info)
 
-    def _on_update_info(self, info):
-        if not info or self._closing:
+    def _show_update_icon(self):
+        btn = getattr(self, "update_btn", None)
+        if btn is None:
             return
-        latest, asset_url = info
+        try:
+            if not btn.winfo_manager():
+                _ar = self.lang == "ar"
+                btn.pack(side="left" if _ar else "right",
+                         padx=(10, 0) if _ar else (0, 10))
+        except Exception:
+            pass
+
+    def _on_update_icon(self):
+        if self._closing or not getattr(self, "_upd_info", None):
+            return
+        self._ask_update()
+
+    def _ask_update(self):
+        info = self._upd_info
+        if not info:
+            return
+        latest, asset_url = info[0], info[1]
+        epoch = info[2] if len(info) > 2 else 0
         t = self.t()
-        if not messagebox.askyesno(t["update_title"],
-                                   t["update_available"].format(v=latest),
-                                   parent=self.root):
+        blocked = bool(getattr(self, "_upd_blocked", False))
+        msg = t["update_blocked"] if blocked else t["update_available"].format(v=latest)
+        if not messagebox.askyesno(t["update_title"], msg, parent=self.root):
+            if not blocked and epoch:
+                # Remember this generation was declined; a NEWER asset later
+                # re-prompts and then blocks until updated.
+                self._upd_seen = epoch
+                self._save_settings()
             return
+        if epoch:
+            self._upd_seen = epoch
         self._show_update_dialog(t)
         threading.Thread(target=self._update_install_worker,
                          args=(asset_url,), daemon=True).start()
+
+    def _on_update_info(self, info):
+        if not info or self._closing:
+            return
+        self._upd_info = info
+        epoch = info[2] if len(info) > 2 else 0
+        # Blocked only when a newer asset exists beyond the one already
+        # declined (seen > 0 and current asset is newer than it).
+        self._upd_blocked = bool(epoch and self._upd_seen and epoch > self._upd_seen)
+        self._show_update_icon()
+        self._ask_update()
 
     def _show_update_dialog(self, t):
         try:
