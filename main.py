@@ -37,7 +37,7 @@ from difflib import SequenceMatcher
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 import skyv_ui as sui
-import skyv_theme
+import skyv_theme as theme
 
 # Must run before `import yt_dlp`: yt_dlp.utils.Popen is a subclass of
 # subprocess.Popen defined at import time. Hiding console windows prevents
@@ -794,29 +794,11 @@ class SkyVDownloaderApp:
         self.root.title("skyV")
         self.root.minsize(940, 660)
 
-        # Aurora 3D theme colors (skyv_theme palette)
-        self.bg_top = "#060C1E"
-        self.bg_mid = "#0A132C"
-        self.bg_bottom = "#040812"
-        self.bg = "#0A132C"
-        self.header_bg = "#0E1529"
-        self.PANEL = "#111A33"
-        self.FIELD = "#0B1226"
-        self.FIELD_hover = "#6EA2FF"
-        self.LINE = "#263659"
-        self.TEXT = "#EEF4FF"
-        self.MUTED = "#8796BA"
-        self.input_bg = "#0D1527"
-        self.input_border = "#2C3C5C"
-        self.accent = "#3D7BFF"
-        self.accent_hover = "#6EA2FF"
-        self.accent_soft = "#9DC0FF"
-        self.chip_bg = "#111A33"
-        self.success = "#2FD58A"
-        self.warning = "#FBBF24"
-        self.danger = "#FF5C72"
-        self.danger_bg = "#3B1D26"
-        self.trough = "#0C1426"
+        # Restore saved dark/light choice BEFORE any widget is coloured.
+        _saved = self._load_settings()
+        theme.set_theme(self.root, _saved.get("theme_mode") or _saved.get("theme") or "dark")
+        self._theme_mode = theme.get_theme_mode()
+        self._sync_self_colors()
 
         load_bundled_fonts()
 
@@ -886,7 +868,7 @@ class SkyVDownloaderApp:
                 "quality_audio": "MP3 · 192 kbps",
                 "folder_label": "مجلد الحفظ",
                 "change_btn": "تغيير",
-                "add_btn": "＋  إضافة إلى قائمة الانتظار",
+                "add_btn": "＋  إضافة إلى قائمة التحميل",
                 "tips": ("• حتى 5 تحميلات معًا والباقي في الانتظار بالترتيب\n"
                          "• إيقاف مؤقت / استئناف / إلغاء لكل ملف على حدة\n"
                          "• روابط Spotify تُنزَّل MP3 من مصدر عام مطابق"),
@@ -984,7 +966,7 @@ class SkyVDownloaderApp:
                 "quality_audio": "MP3 · 192 kbps",
                 "folder_label": "Save to",
                 "change_btn": "Change",
-                "add_btn": "＋  Add to queue",
+                "add_btn": "＋  Add to download list",
                 "tips": ("• Up to 5 downloads at once; the rest wait in order\n"
                          "• Pause / resume / cancel each file independently\n"
                          "• Spotify links are saved as MP3 from a matching public source"),
@@ -1095,6 +1077,7 @@ class SkyVDownloaderApp:
             data["geometry"] = self._normal_geometry or geom
             data["zoomed"] = (state == "zoomed")
             data["lang"] = self.lang
+            data["theme_mode"] = getattr(self, "_theme_mode", theme.get_theme_mode())
             data["open_after"] = bool(getattr(self, "_open_after", False))
             with open(self._settings_path(), "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1263,14 +1246,104 @@ class SkyVDownloaderApp:
         self.root.option_add("*TCombobox*Listbox.background", self.input_bg)
         self.root.option_add("*TCombobox*Listbox.foreground", self.TEXT)
         self.root.option_add("*TCombobox*Listbox.selectBackground", self.accent)
-        self.root.option_add("*TCombobox*Listbox.selectForeground", "#FFFFFF")
+        self.root.option_add("*TCombobox*Listbox.selectForeground", theme.ON_ACCENT)
         self.root.option_add("*TCombobox*Listbox.font", ("Segoe UI", 10))
 
-    def _bg_scene_tick(self):
-        if getattr(self, "_bg_scene", None) is not None:
-            self._bg_scene.tick(time.perf_counter())
+    _THEME_KEYS = ("BG", "PANEL", "FIELD", "LINE", "TEXT", "MUTED", "ACCENT",
+                   "ON_ACCENT", "BTN", "GREEN", "RED", "DANGER_BG")
+
+    def _sync_self_colors(self):
+        self.bg_top = self.bg_mid = self.bg_bottom = theme.BG
+        self.bg = theme.BG
+        self.header_bg = theme.BG
+        self.PANEL = theme.PANEL
+        self.FIELD = theme.FIELD
+        self.FIELD_hover = theme.BTN
+        self.LINE = theme.LINE
+        self.TEXT = theme.TEXT
+        self.MUTED = theme.MUTED
+        self.input_bg = theme.FIELD
+        self.input_border = theme.LINE
+        self.accent = theme.ACCENT
+        self.accent_hover = theme.ACCENT
+        self.accent_soft = theme.ACCENT
+        self.BTN = theme.BTN
+        self.ON_ACCENT = theme.ON_ACCENT
+        self.chip_bg = theme.PANEL
+        self.success = theme.GREEN
+        self.warning = theme.GREEN
+        self.danger = theme.RED
+        self.danger_bg = theme.DANGER_BG
+        self.trough = theme.LINE
+
+    def _recolor_tree(self, mapping):
+        if not mapping:
+            return
+
+        def walk(w):
+            if isinstance(w, theme.Button3D):
+                mapped = mapping.get(str(getattr(w, "color", "")).upper())
+                if mapped:
+                    w.color = mapped
+            kwargs = {}
+            for opt in ("bg", "fg", "activebackground", "activeforeground",
+                        "disabledforeground", "insertbackground",
+                        "highlightbackground", "selectcolor", "readonlybackground"):
+                try:
+                    val = w.cget(opt)
+                except Exception:
+                    continue
+                new = mapping.get(str(val).upper())
+                if new:
+                    kwargs[opt] = new
+            if kwargs:
+                try:
+                    w.configure(**kwargs)
+                except Exception:
+                    pass
+            if isinstance(w, theme.Button3D):
+                try:
+                    w.draw()
+                except Exception:
+                    pass
+            for child in w.winfo_children():
+                walk(child)
+
+        walk(self.root)
+
+    def set_theme_mode(self, mode):
+        old = {k: getattr(theme, k) for k in self._THEME_KEYS}
+        theme.set_theme(self.root, mode)
+        self._theme_mode = theme.get_theme_mode()
+        mapping = {old[k].upper(): getattr(theme, k) for k in self._THEME_KEYS
+                   if old[k].upper() != getattr(theme, k).upper()}
+        if getattr(self, "_form_msg_color", None) and self._form_msg_color.upper() in mapping:
+            self._form_msg_color = mapping[self._form_msg_color.upper()]
+        self._sync_self_colors()
+        self.root.configure(bg=theme.BG)
+        self._recolor_tree(mapping)
+        self._setup_styles()
+        self._apply_theme_options()
+        if hasattr(self, "lang_btns"):
+            self._style_lang_buttons()
+        if hasattr(self, "mode_btns"):
+            self._style_mode_buttons()
+        if hasattr(self, "theme_btn"):
+            self.theme_btn.set_text("☾" if self._theme_mode == "light" else "☀")
+        if hasattr(self, "_bg_scene"):
+            self._bg_scene.draw_backdrop()
+        for task in list(getattr(self, "_tasks", {}).values()):
+            self._render_task(task)
+        self._save_settings()
+
+    # Back-compat alias
+    set_theme = set_theme_mode
+
+    def toggle_theme(self):
+        self.set_theme_mode("light" if theme.get_theme_mode() == "dark" else "dark")
 
     def _start_bg_scene(self):
+        # Flat theme.BG only: no animation, gradient or shapes.
         try:
             w = max(self.root.winfo_width(), 1080)
             h = max(self.root.winfo_height(), 760)
@@ -1278,17 +1351,11 @@ class SkyVDownloaderApp:
             w, h = 1080, 760
         try:
             self.bg_canvas.place(x=0, y=0, width=w, height=h)
+            self.bg_canvas.configure(bg=theme.BG)
         except Exception:
             pass
-        colors = {
-            "bg_top": self.bg_top,
-            "bg_mid": self.bg_mid,
-            "bg_bottom": self.bg_bottom,
-        }
-        self._bg_scene = sui.BackgroundScene(self.bg_canvas, colors)
+        self._bg_scene = sui.BackgroundScene(self.bg_canvas)
         self._bg_scene.draw_backdrop(w, h)
-        self._bg_scene.build()
-        self.root.after(33, self._bg_scene_tick)
 
     # ------------------------------------------------------------------
     # Widget construction
@@ -1317,9 +1384,15 @@ class SkyVDownloaderApp:
                                   bg=self.header_bg, fg=self.MUTED)
         self.brand_sub.pack(anchor="w")
 
-        self.help_btn = skyv_theme.Button3D(
+        self.theme_btn = theme.Button3D(
+            header_inner, text="☾" if self._theme_mode == "light" else "☀",
+            command=self.toggle_theme, color=self.MUTED, width=40, height=32,
+            bg=self.header_bg, font=("Segoe UI", 11, "bold"))
+        self.theme_btn.pack(side="right", padx=(8, 0))
+
+        self.help_btn = theme.Button3D(
             header_inner, text="؟", command=self.show_help_dialog,
-            color="#8796BA", width=40, height=32,
+            color=self.MUTED, width=40, height=32,
             bg=self.chip_bg, font=("Segoe UI", 11, "bold"))
         self.help_btn.pack(side="right")
 
@@ -1327,9 +1400,9 @@ class SkyVDownloaderApp:
         lang_box = tk.Frame(header_inner, bg=self.header_bg)
         lang_box.pack(side="right", padx=(0, 10))
         for code, label in (("ar", "عربي"), ("en", "EN")):
-            b = skyv_theme.Button3D(
+            b = theme.Button3D(
                 lang_box, text=label, command=lambda c=code: self.set_language(c),
-                color="#8796BA", width=50, height=32,
+                color=self.MUTED, width=50, height=32,
                 bg=self.header_bg, font=("Segoe UI", 9, "bold"))
             b.pack(side="left", padx=(0, 4))
             self.lang_btns[code] = b
@@ -1368,10 +1441,10 @@ class SkyVDownloaderApp:
         self.url_entry.pack(side="left", fill="x", expand=True, padx=10, pady=8)
         self.url_entry.bind("<Control-v>", self.paste_from_keyboard)
         self.url_entry.bind("<Control-V>", self.paste_from_keyboard)
-        self.action_btn = skyv_theme.Button3D(
+        self.action_btn = theme.Button3D(
             self.input_box, text=self.texts[self.lang].get("paste_btn", "Paste"),
             command=self.perform_input_action,
-            color="#3D7BFF", width=100, height=32,
+            color=self.accent, width=100, height=32,
             bg=self.chip_bg, font=("Segoe UI", 8, "bold"))
         self.action_btn.pack(side="right", padx=6, pady=5)
 
@@ -1385,15 +1458,15 @@ class SkyVDownloaderApp:
             mode_row.grid_columnconfigure(i, weight=1, uniform="modes")
         self.mode_btns = {}
         for i, mode in enumerate(("video", "audio", "convert")):
-            b = skyv_theme.Button3D(
+            b = theme.Button3D(
                 mode_row, text=self.texts[self.lang].get("type_" + mode, mode),
                 command=lambda m=mode: self.set_mode(m),
-                color="#3D7BFF", width=0, height=32,
+                color=self.accent, width=0, height=32,
                 bg=self.PANEL, font=("Segoe UI", 9, "bold"))
             b.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else 4, 0))
             self.mode_btns[mode] = b
         # Set initial selection to video mode
-        self.mode_btns["video"].set_color("#3D7BFF")
+        self.mode_btns["video"].set_color(self.accent)
         self._style_mode_buttons()
 
         qrow = tk.Frame(body, bg=self.PANEL)
@@ -1424,10 +1497,10 @@ class SkyVDownloaderApp:
                                      readonlybackground=self.input_bg, relief="flat",
                                      bd=0, state="readonly")
         self.folder_entry.pack(side="left", fill="x", expand=True, padx=10, pady=8)
-        self.change_folder_btn = skyv_theme.Button3D(
+        self.change_folder_btn = theme.Button3D(
             folder_row, text=self.texts[self.lang].get("change_btn", "Change"),
             command=self.choose_folder,
-            color="#8796BA", width=80, height=32,
+            color=self.MUTED, width=80, height=32,
             bg=self.chip_bg, font=("Segoe UI", 8, "bold"))
         self.change_folder_btn.pack(side="right", padx=6, pady=5)
 
@@ -1441,10 +1514,10 @@ class SkyVDownloaderApp:
             highlightthickness=0)
         self.open_after_cb.pack(anchor="w", pady=(6, 0))
 
-        self.add_btn = skyv_theme.Button3D(
+        self.add_btn = theme.Button3D(
             body, text=self.texts[self.lang].get("add_btn", "＋  إضافة إلى قائمة الانتظار"),
             command=self.add_to_queue,
-            color="#3D7BFF", width=0, height=56,
+            color=self.accent, width=0, height=56,
             bg=self.PANEL, font=("Segoe UI", 11, "bold"))
         self.add_btn.pack(fill="x", pady=(16, 0), ipady=0)
 
@@ -1499,11 +1572,18 @@ class SkyVDownloaderApp:
             footer_inner, text=f"skyV v{APP_VERSION}  ·  Created by FZA3HA",
             font=("Segoe UI", 8), bg=self.header_bg, fg=self.MUTED)
         self.footer_brand.pack(side="left")
+        # Luxurious gold pill link: thin accent border, BTN fill, accent text.
+        # Hover fills it with the accent (white-on-gold/brown text), no underline.
         self.contact_lbl = tk.Label(
-            footer_inner, font=("Segoe UI", 9, "underline"), bg=self.header_bg,
-            fg=self.accent_soft, cursor="hand2")
+            footer_inner, font=("Segoe UI", 9, "bold"), bg=self.BTN,
+            fg=self.accent, highlightbackground=self.accent, highlightthickness=1,
+            padx=14, pady=3, cursor="hand2")
         self.contact_lbl.pack(side="right")
         self.contact_lbl.bind("<Button-1>", lambda e: self.open_contact_link())
+        self.contact_lbl.bind("<Enter>", lambda e: self.contact_lbl.configure(
+            bg=self.accent, fg=theme.ON_ACCENT, highlightbackground=self.accent))
+        self.contact_lbl.bind("<Leave>", lambda e: self.contact_lbl.configure(
+            bg=self.BTN, fg=self.accent, highlightbackground=self.accent))
 
     # ------------------------------------------------------------------
     # UI helpers
@@ -2570,8 +2650,8 @@ class SkyVDownloaderApp:
         action_btn.grid(row=0, column=2, padx=(0, 4))
         cancel_btn = tk.Button(
             top, font=("Segoe UI", 8, "bold"), relief="flat", bd=0, cursor="hand2",
-            bg=self.danger_bg, fg="#FFB4B4", activebackground="#552734",
-            activeforeground="#FFD0D0", disabledforeground="#8C6A70",
+            bg=self.danger_bg, fg=theme.TEXT, activebackground=theme.RED,
+            activeforeground=theme.ON_ACCENT, disabledforeground=self.MUTED,
             padx=10, pady=2, command=lambda tid=task.tid: self.cancel_task(tid))
         cancel_btn.grid(row=0, column=3)
         mid = tk.Frame(card, bg=self.FIELD)
