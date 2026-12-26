@@ -1,0 +1,22 @@
+name: skyV
+options:
+  bundleIdPrefix: com.fza3ha
+targets:
+  skyV:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SkyV
+        excludes:
+          - "**/.DS_Store"
+    settings:
+      base:
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "20005"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: SkyV/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"

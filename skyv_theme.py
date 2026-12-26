@@ -41,58 +41,13 @@ def _colorref(hex_color):
     return r | (g << 8) | (b << 16)  # COLORREF is 0x00BBGGRR
 
 
-def _set_native_titlebar(root):
-    """Paint the Windows title bar with theme.BG (caption) / theme.TEXT
-    (caption text) so no white/light strip shows above the app."""
-    if root is None:
-        return
-    try:
-        hwnd = root.winfo_id()
-        try:
-            hwnd = ctypes.windll.user32.GetAncestor(hwnd, 2) or hwnd  # GA_ROOT
-        except Exception:
-            pass
-        dwm = ctypes.windll.dwmapi
-        dark = ctypes.c_int(1 if _theme_mode == "dark" else 0)
-        targets = {hwnd}
-        try:
-            targets.add(root.winfo_id())
-        except Exception:
-            pass
-        for target in targets:
-            # DWMWA_USE_IMMERSIVE_DARK_MODE (20)
-            try:
-                dwm.DwmSetWindowAttribute(ctypes.c_void_p(target), 20,
-                                          ctypes.byref(dark), ctypes.sizeof(dark))
-            except Exception:
-                pass
-            for attr, color in ((34, BG), (35, TEXT)):  # CAPTION_COLOR / TEXT_COLOR (Win11)
-                val = ctypes.c_int(_colorref(color))
-                try:
-                    dwm.DwmSetWindowAttribute(ctypes.c_void_p(target), attr,
-                                              ctypes.byref(val), ctypes.sizeof(val))
-                except Exception:
-                    pass
-    except Exception:
-        pass
-
-
-apply_titlebar = _set_native_titlebar
-
-
 def set_theme(root, mode="dark"):
     """Switch dark/light. Rewrites the live theme.* tokens and ttk styles."""
     global _theme_mode
     _theme_mode = "light" if mode == "light" else "dark"
     palette = LIGHT if _theme_mode == "light" else DARK
     globals().update(palette)
-    _set_native_titlebar(root)
     if root is not None:
-        try:
-            root.after_idle(lambda: _set_native_titlebar(root))
-            root.after(200, lambda: _set_native_titlebar(root))
-        except Exception:
-            pass
         try:
             style = ttk.Style(root)
             try:
@@ -128,7 +83,7 @@ class Button3D(tk.Canvas):
     so redraw() after set_theme() recolours it."""
 
     def __init__(self, parent, text, command=None, color=None, width=140,
-                 height=44, bg=None, font=None):
+                 height=44, bg=None, font=None, flat=False):
         super().__init__(parent, width=width, height=height,
                          bg=PANEL if bg is None else bg,
                          highlightthickness=0, cursor="hand2", takefocus=1)
@@ -136,6 +91,7 @@ class Button3D(tk.Canvas):
         self.command = command
         self.color = ACCENT if color is None else color
         self.font = font or (FONT, 11, "bold")
+        self.flat = flat
         self.hover = self.down = False
         for seq, fn in (("<Configure>", lambda e: self.draw()),
                         ("<Enter>", lambda e: self._set(hover=True)),
@@ -175,12 +131,21 @@ class Button3D(tk.Canvas):
         self.delete("all")
         w = self.winfo_width() if self.winfo_width() > 1 else int(self["width"])
         h = self.winfo_height() if self.winfo_height() > 1 else int(self["height"])
-        is_accent = (self.color or "").upper() == ACCENT.upper()
-        face = ACCENT if is_accent else PANEL
-        fg = ON_ACCENT if is_accent else MUTED
-        if self.down:
-            face = BTN if not is_accent else face
-        self.create_rectangle(1, 1, w - 1, h - 1, fill=face, outline=LINE)
+        _col = (self.color or "").upper()
+        is_accent = _col == ACCENT.upper()
+        is_red = _col == RED.upper()
+        face = ACCENT if is_accent else (RED if is_red else PANEL)
+        fg = ON_ACCENT if (is_accent or is_red) else MUTED
+        if self.flat and not self.hover and not self.down and not is_accent and not is_red:
+            # Borderless header icon: glyph only, no box/background.
+            self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=self.font)
+            return
+        if self.flat and not is_accent and not is_red:
+            face = BTN
+            fg = TEXT if self.hover else MUTED
+        if self.down and not is_accent and not is_red:
+            face = BTN
+        self.create_rectangle(1, 1, w - 1, h - 1, fill=face, outline="" if self.flat else LINE)
         self.create_text(w / 2, h / 2, text=self.text, fill=fg, font=self.font)
 
 

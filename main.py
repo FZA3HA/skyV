@@ -819,6 +819,16 @@ class SkyVDownloaderApp:
         self.root = root
         self.root.title("skyV")
         self.root.minsize(940, 660)
+        # Frameless window: native Windows title bar is removed and its
+        # controls are integrated into our own header (see _setup_window_controls).
+        self._is_maximized = False
+        self._pre_max_geometry = None
+        self._drag_start = None
+        self._resize_start = None
+        try:
+            self.root.overrideredirect(True)
+        except Exception:
+            pass
 
         # Restore saved dark/light choice BEFORE any widget is coloured.
         _saved = self._load_settings()
@@ -1083,10 +1093,10 @@ class SkyVDownloaderApp:
             data = self._load_settings()
             state = self.root.state()
             geom = self.root.geometry()
-            if state == "normal":
+            if state == "normal" and not getattr(self, "_is_maximized", False):
                 self._normal_geometry = geom
-            data["geometry"] = self._normal_geometry or geom
-            data["zoomed"] = (state == "zoomed")
+            data["geometry"] = self._pre_max_geometry or self._normal_geometry or geom
+            data["zoomed"] = (state == "zoomed") or bool(getattr(self, "_is_maximized", False))
             data["lang"] = self.lang
             data["theme_mode"] = getattr(self, "_theme_mode", theme.get_theme_mode())
             data["open_after"] = bool(getattr(self, "_open_after", False))
@@ -1112,7 +1122,7 @@ class SkyVDownloaderApp:
         if event.widget is not self.root or self._closing:
             return
         try:
-            if self.root.state() == "normal":
+            if self.root.state() == "normal" and not getattr(self, "_is_maximized", False):
                 self._normal_geometry = self.root.geometry()
         except Exception:
             pass
@@ -1142,10 +1152,7 @@ class SkyVDownloaderApp:
                 self.root.geometry(f"{w}x{h}+{x}+{y}")
                 self._normal_geometry = f"{w}x{h}+{x}+{y}"
                 if saved.get("zoomed"):
-                    try:
-                        self.root.state("zoomed")
-                    except Exception:
-                        pass
+                    self._set_maximized(True)
                 return
         w, h = 1080, 760
         x = max(0, (sw - w) // 2)
@@ -1189,6 +1196,158 @@ class SkyVDownloaderApp:
             self.root.iconbitmap(default=ico)
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # Frameless window controls (drag / resize / min / max / close)
+    # ------------------------------------------------------------------
+    def _work_area(self):
+        """Usable screen area (excludes the Windows taskbar)."""
+        try:
+            class _RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+            r = _RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(r), 0):
+                return r.left, r.top, r.right - r.left, r.bottom - r.top
+        except Exception:
+            pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
+    def _set_maximized(self, value):
+        value = bool(value)
+        if value == self._is_maximized:
+            # still refresh the glyph in case buttons were just rebuilt
+            self._refresh_max_glyph()
+            return
+        if value:
+            self._pre_max_geometry = self.root.geometry()
+            x, y, w, h = self._work_area()
+            self._is_maximized = True
+            self.root.geometry(f"{w}x{h}+{x}+{y}")
+        else:
+            self._is_maximized = False
+            if self._pre_max_geometry:
+                self.root.geometry(self._pre_max_geometry)
+            elif self._normal_geometry:
+                self.root.geometry(self._normal_geometry)
+        self._refresh_max_glyph()
+
+    def _refresh_max_glyph(self):
+        btn = getattr(self, "_max_btn", None)
+        if btn is not None:
+            try:
+                btn.set_text("❐" if self._is_maximized else "▢")
+            except Exception:
+                pass
+
+    def _toggle_maximize(self):
+        self._set_maximized(not self._is_maximized)
+
+    def _window_minimize(self):
+        # Tk's iconify() does not minimize an override-redirect (frameless)
+        # window on Windows; ask the OS directly (SW_MINIMIZE), which also
+        # puts it on the taskbar like any native window.
+        try:
+            hwnd = self.root.winfo_id()
+            try:
+                hwnd = ctypes.windll.user32.GetAncestor(hwnd, 2) or hwnd
+            except Exception:
+                pass
+            ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            return
+        except Exception:
+            pass
+        try:
+            self.root.iconify()
+        except Exception:
+            pass
+
+    def _drag_begin(self, event):
+        if self._is_maximized:
+            return
+        self._drag_start = (event.x_root, event.y_root,
+                            self.root.winfo_x(), self.root.winfo_y(),
+                            self.root.winfo_width(), self.root.winfo_height())
+
+    def _drag_move(self, event):
+        if not self._drag_start or self._is_maximized:
+            return
+        sx, sy, x0, y0, w, h = self._drag_start
+        self.root.geometry(f"{w}x{h}+{x0 + event.x_root - sx}+{y0 + event.y_root - sy}")
+
+    def _drag_end(self, event):
+        self._drag_start = None
+
+    def _bind_header_drag(self, widget):
+        for child in widget.winfo_children():
+            if isinstance(child, tk.Canvas):
+                continue  # Button3D controls keep their own bindings
+            child.bind("<ButtonPress-1>", self._drag_begin)
+            child.bind("<B1-Motion>", self._drag_move)
+            child.bind("<ButtonRelease-1>", self._drag_end)
+            child.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+            self._bind_header_drag(child)
+        widget.bind("<ButtonPress-1>", self._drag_begin)
+        widget.bind("<B1-Motion>", self._drag_move)
+        widget.bind("<ButtonRelease-1>", self._drag_end)
+        widget.bind("<Double-Button-1>", lambda e: self._toggle_maximize())
+
+    def _setup_resize_grips(self):
+        thick, corner = 6, 14
+        specs = [
+            ("w", dict(x=0, relheight=1, width=thick), "sb_h_double_arrow"),
+            ("e", dict(relx=1, x=-thick, relheight=1, width=thick), "sb_h_double_arrow"),
+            ("n", dict(relwidth=1, height=thick), "sb_v_double_arrow"),
+            ("s", dict(rely=1, y=-thick, relwidth=1, height=thick), "sb_v_double_arrow"),
+            ("nw", dict(width=corner, height=corner), "size_nw_se"),
+            ("ne", dict(relx=1, x=-corner, width=corner, height=corner), "size_ne_sw"),
+            ("sw", dict(rely=1, y=-corner, width=corner, height=corner), "size_ne_sw"),
+            ("se", dict(relx=1, x=-corner, rely=1, y=-corner, width=corner, height=corner), "size_nw_se"),
+        ]
+        for mode, geo, cursor in specs:
+            g = tk.Frame(self.root, bg=self.bg, bd=0, highlightthickness=0)
+            try:
+                g.place(**geo)
+            except Exception:
+                continue
+            try:
+                g.configure(cursor=cursor)
+            except Exception:
+                pass
+            g.bind("<ButtonPress-1>", lambda e, m=mode: self._resize_begin(m, e))
+            g.bind("<B1-Motion>", self._resize_move)
+            g.bind("<ButtonRelease-1>", lambda e: setattr(self, "_resize_start", None))
+
+    def _resize_begin(self, mode, event):
+        if self._is_maximized:
+            return
+        self._resize_start = (mode, event.x_root, event.y_root,
+                              self.root.winfo_width(), self.root.winfo_height(),
+                              self.root.winfo_x(), self.root.winfo_y())
+
+    def _resize_move(self, event):
+        if not getattr(self, "_resize_start", None) or self._is_maximized:
+            return
+        mode, sx, sy, sw, sh, x0, y0 = self._resize_start
+        dx, dy = event.x_root - sx, event.y_root - sy
+        x, y, w, h = x0, y0, sw, sh
+        if "e" in mode:
+            w = sw + dx
+        if "s" in mode:
+            h = sh + dy
+        if "w" in mode:
+            w = sw - dx; x = x0 + dx
+        if "n" in mode:
+            h = sh - dy; y = y0 + dy
+        if w < 940:
+            if "w" in mode:
+                x -= (940 - w)
+            w = 940
+        if h < 660:
+            if "n" in mode:
+                y -= (660 - h)
+            h = 660
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
     def _setup_styles(self):
         style = ttk.Style(self.root)
@@ -1404,10 +1563,34 @@ class SkyVDownloaderApp:
                                   bg=self.header_bg, fg=self.MUTED)
         self.brand_sub.pack(anchor=_a_start)
 
+        # Window controls integrated into the header (frameless window):
+        # close is packed first so it sits at the extreme end side, then
+        # maximize/restore, then minimize — like native Windows buttons.
+        self._win_close_btn = theme.Button3D(
+            header_inner, text="✕", command=self.on_close,
+            color=self.MUTED, width=46, height=32,
+            bg=self.header_bg, font=("Segoe UI", 11, "bold"), flat=True)
+        self._win_close_btn.pack(side=_end)
+        self._win_close_btn.bind(
+            "<Enter>", lambda e: self._win_close_btn.set_color(theme.RED))
+        self._win_close_btn.bind(
+            "<Leave>", lambda e: self._win_close_btn.set_color(self.MUTED))
+        self._max_btn = theme.Button3D(
+            header_inner, text="❐" if self._is_maximized else "▢",
+            command=self._toggle_maximize,
+            color=self.MUTED, width=46, height=32,
+            bg=self.header_bg, font=("Segoe UI", 11, "bold"), flat=True)
+        self._max_btn.pack(side=_end, padx=2)
+        self._min_btn = theme.Button3D(
+            header_inner, text="–", command=self._window_minimize,
+            color=self.MUTED, width=46, height=32,
+            bg=self.header_bg, font=("Segoe UI", 11, "bold"), flat=True)
+        self._min_btn.pack(side=_end, padx=2)
+
         self.theme_btn = theme.Button3D(
             header_inner, text="☾" if self._theme_mode == "light" else "☀",
             command=self.toggle_theme, color=self.MUTED, width=40, height=32,
-            bg=self.header_bg, font=("Segoe UI", 11, "bold"))
+            bg=self.header_bg, font=("Segoe UI", 11, "bold"), flat=True)
         self.theme_btn.pack(side=_end, padx=(0, 8) if _ar else (8, 0))
 
         self.lang_btns = {}
@@ -1417,7 +1600,7 @@ class SkyVDownloaderApp:
             b = theme.Button3D(
                 lang_box, text=label, command=lambda c=code: self.set_language(c),
                 color=self.MUTED, width=50, height=32,
-                bg=self.header_bg, font=("Segoe UI", 9, "bold"))
+                bg=self.header_bg, font=("Segoe UI", 9, "bold"), flat=True)
             b.pack(side=_start, padx=(4, 0) if _ar else (0, 4))
             self.lang_btns[code] = b
         self._style_lang_buttons()
@@ -1620,6 +1803,10 @@ class SkyVDownloaderApp:
             bg=self.accent, fg=theme.ON_ACCENT, highlightbackground=self.accent))
         self.contact_lbl.bind("<Leave>", lambda e: self.contact_lbl.configure(
             bg=self.BTN, fg=self.accent, highlightbackground=self.accent))
+
+        # Frameless window: drag by the header, resize from the edges.
+        self._bind_header_drag(header)
+        self._setup_resize_grips()
 
     # ------------------------------------------------------------------
     # UI helpers
