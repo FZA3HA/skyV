@@ -931,19 +931,6 @@ class SkyVDownloaderApp:
                 "contact": "تواصل مع المطور",
                 "exit_title": "تحميلات نشطة",
                 "exit_ask": ("توجد {n} عملية تحميل/انتظار. هل تريد الخروج وإلغاءها؟"),
-                "help_title": "مميزات skyV",
-                "help_text": (
-                    "• قائمة انتظار احترافية: حتى 5 تحميلات معًا والباقي يبدأ بالترتيب.\n"
-                    "• إيقاف مؤقت واستئناف وإلغاء لكل ملف بشكل مستقل.\n"
-                    "• اكتشاف جودات الفيديو تلقائيًا من الرابط.\n"
-                    "• تحميل الصوت MP3 مع الغلاف والوسوم (المغني/الألبوم).\n"
-                    "• تحويل ملف فيديو محلي إلى MP3 مع الغلاف.\n"
-                    "• روابط Spotify: قراءة بيانات الأغنية وتنزيلها MP3 من مصدر عام مطابق.\n"
-                    "• واجهة داكنة عصرية + لغتان (عربي / English).\n"
-                    "• يتذكر مكان وحجم النافذة عند إعادة التشغيل.\n"
-                    "• تحديث تلقائي من GitHub Releases.\n"
-                    "• السجل في skyV.log."
-                ),
                 "update_title": "تحديث skyV",
                 "update_available": "يوجد إصدار جديد ({v}) متاح.\nهل تريد التحديث الآن؟",
                 "update_downloading": "جاري تنزيل التحديث...",
@@ -1029,19 +1016,6 @@ class SkyVDownloaderApp:
                 "contact": "Contact the developer",
                 "exit_title": "Active downloads",
                 "exit_ask": "{n} download(s) are still active or waiting. Exit and cancel them?",
-                "help_title": "skyV features",
-                "help_text": (
-                    "• Professional queue: up to 5 downloads at once, the rest start in order.\n"
-                    "• Pause, resume, and cancel each file independently.\n"
-                    "• Auto-detects available video qualities from the link.\n"
-                    "• MP3 audio download with cover art and tags (artist/album).\n"
-                    "• Convert a local video file to MP3 with cover art.\n"
-                    "• Spotify links: track metadata is matched and saved as MP3 from a public source.\n"
-                    "• Modern dark UI + two languages (Arabic / English).\n"
-                    "• Remembers window position and size between runs.\n"
-                    "• Auto-update from GitHub Releases.\n"
-                    "• Logs to skyV.log."
-                ),
                 "update_title": "skyV update",
                 "update_available": "A new version ({v}) is available.\nUpdate now?",
                 "update_downloading": "Downloading update...",
@@ -1390,12 +1364,6 @@ class SkyVDownloaderApp:
             bg=self.header_bg, font=("Segoe UI", 11, "bold"))
         self.theme_btn.pack(side="right", padx=(8, 0))
 
-        self.help_btn = theme.Button3D(
-            header_inner, text="؟", command=self.show_help_dialog,
-            color=self.MUTED, width=40, height=32,
-            bg=self.chip_bg, font=("Segoe UI", 11, "bold"))
-        self.help_btn.pack(side="right")
-
         self.lang_btns = {}
         lang_box = tk.Frame(header_inner, bg=self.header_bg)
         lang_box.pack(side="right", padx=(0, 10))
@@ -1672,10 +1640,6 @@ class SkyVDownloaderApp:
             webbrowser.open("https://fza3ha.github.io/")
         except Exception as exc:
             logging.warning("could not open contact link: %s", exc)
-
-    def show_help_dialog(self):
-        t = self.t()
-        messagebox.showinfo(t["help_title"], t["help_text"], parent=self.root)
 
     # ------------------------------------------------------------------
     # Language / mode / input handling
