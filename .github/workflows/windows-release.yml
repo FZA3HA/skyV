@@ -1,0 +1,52 @@
+name: Windows release (signed)
+
+# Builds skyV.exe on a Windows runner and, when SignPath secrets exist,
+# submits it for code signing (free SignPath Foundation certificate for
+# open-source projects). Unsigned artifact is always uploaded so the
+# workflow stays green before SignPath approval.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Build unsigned exe
+        run: |
+          python -m PyInstaller --noconfirm --clean --distpath dist --workpath build skyV.spec
+      - name: Upload unsigned exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: skyV-unsigned
+          path: dist/skyV.exe
+      - name: Sign with SignPath (Foundation)
+        if: ${{ env.SIGNPATH_API_TOKEN != '' }}
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORG_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG || 'skyv' }}
+          SIGNPATH_POLICY_SLUG: ${{ vars.SIGNPATH_POLICY_SLUG || 'release-signing' }}
+        uses: signpath/github-action-submit-signing-request@v1.1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
+          github-artifact-name: "skyV-unsigned"
+          wait-for-completion: true
+          output-artifact-name: "skyV-signed"
+      - name: Note (signing not configured)
+        if: ${{ env.SIGNPATH_API_TOKEN == '' }}
+        run: |
+          echo "SIGNPATH_API_TOKEN secret is not set - uploaded unsigned exe only."
+          echo "Smart App Control will block this build on other machines until"
+          echo "the exe is signed with a publicly trusted certificate."

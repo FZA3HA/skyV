@@ -60,9 +60,33 @@ python -m PyInstaller --noconfirm --clean skyV.spec --distpath dist --workpath b
   `yt_dlp_ejs` و `imageio_ffmpeg` (محرك ffmpeg) والوحدات المطلوبة
   (`brotli` و `websockets` و `curl_cffi` و `mutagen`).
 - الناتج: `dist\skyV.exe` (ملف واحد، بدون نافذة كونسول).
+- ملف الـ exe غير موقّع حاليًا؛ على ويندوز 11 هيظهر تحذير Smart App Control
+  (`Smart App Control blocked an app`) ويمنعه من التشغيل طالما هو غير موقّع.
+  الحل الجذري هو توقيع رقمي بشهادة موثوقة — راجع «توقيع النسخة» أسفله.
 
 > عند التشغيل من المصدر أو البناء على جهاز آخر استخدم Python 3.11+ وثبّت **Deno** أيضًا.
 > النسخة الحالية من `yt-dlp` (2026.12.12) لم تعد تدعم Python 3.10.
+
+## توقيع النسخة (Smart App Control)
+
+الووركفلو `.github/workflows/windows-release.yml` يبني الـ exe على GitHub
+Actions ويوقّعه تلقائيًا عبر [SignPath Foundation](https://signpath.org/) —
+شهادة توقيع موثوقة مجانية للمشاريع المفتوحة المصدر، والمفتاح محفوظ في HSM
+عندهم ومربوط بالريبو ده. التفعيل مرة واحدة من عندك:
+
+1. قدّم على <https://signpath.org/apply> للريبو `FZA3HA/skyV` (public).
+2. بعد الموافقة، أنشئ مشروعًا (slug: `skyv`) وسياسة توقيع
+   (slug: `release-signing`) تسمح بـ `skyV.exe`.
+3. في ريبو GitHub: Settings ← Secrets and variables ← Actions:
+   - سرّ `SIGNPATH_API_TOKEN`.
+   - متغيّر `SIGNPATH_ORG_ID` (معرف المنظمة من SignPath).
+   - اختياري: `SIGNPATH_PROJECT_SLUG` / `SIGNPATH_POLICY_SLUG`.
+4. شغّل ووركفلو «Windows release (signed)» يدويًا من تبويب Actions؛
+   الناتج الموقّع بيظهر كـ artifact باسم `skyV-signed` وارفع منه `skyV.exe`
+   الموقّع على الريليز بدل النسخة الخام.
+
+> حتى يتم التفعيل، النسخ المنشورة غير موقّعة والمستخدمون على ويندوز 11
+> بـ Smart App Control شغّال هيحتاجوا يقفلوه من Windows Security.
 
 ## الإعدادات والسجل
 
