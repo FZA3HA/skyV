@@ -17,13 +17,13 @@ struct Palette {
     static let dark = Palette(
         bg: Color(hex: "#1C1D20"), panel: Color(hex: "#26282C"), field: Color(hex: "#17181A"),
         line: Color(hex: "#3B3E44"), text: Color(hex: "#EDEAE3"), muted: Color(hex: "#9A9DA3"),
-        accent: Color(hex: "#C08716"), onAccent: Color(hex: "#1D1608"), btn: Color(hex: "#373A40"),
+        accent: Color(hex: "#2F7FFF"), onAccent: Color(hex: "#FFFFFF"), btn: Color(hex: "#373A40"),
         green: Color(hex: "#7FA66A"), red: Color(hex: "#CF6A5B")
     )
     static let light = Palette(
         bg: Color(hex: "#E7E8E4"), panel: Color(hex: "#FAFAF8"), field: Color(hex: "#FFFFFF"),
         line: Color(hex: "#C9CBC5"), text: Color(hex: "#202226"), muted: Color(hex: "#62666D"),
-        accent: Color(hex: "#7E4B0A"), onAccent: Color(hex: "#FFFFFE"), btn: Color(hex: "#DDDFD9"),
+        accent: Color(hex: "#0061FB"), onAccent: Color(hex: "#FFFFFF"), btn: Color(hex: "#DDDFD9"),
         green: Color(hex: "#3F7A3A"), red: Color(hex: "#A93C2E")
     )
     static func of(_ mode: String) -> Palette { mode == "light" ? light : dark }

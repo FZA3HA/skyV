@@ -17,11 +17,11 @@ data class Palette(
 object Palettes {
     val dark = Palette(
         "#1C1D20", "#26282C", "#17181A", "#3B3E44", "#EDEAE3", "#9A9DA3",
-        "#C08716", "#1D1608", "#373A40", "#7FA66A", "#CF6A5B"
+        "#2F7FFF", "#FFFFFF", "#373A40", "#7FA66A", "#CF6A5B"
     )
     val light = Palette(
         "#E7E8E4", "#FAFAF8", "#FFFFFF", "#C9CBC5", "#202226", "#62666D",
-        "#7E4B0A", "#FFFFFE", "#DDDFD9", "#3F7A3A", "#A93C2E"
+        "#0061FB", "#FFFFFF", "#DDDFD9", "#3F7A3A", "#A93C2E"
     )
     fun of(mode: String): Palette = if (mode == "light") light else dark
 }

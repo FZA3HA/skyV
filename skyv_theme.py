@@ -6,17 +6,17 @@ import tkinter.ttk as ttk
 
 FONT = "Tajawal"
 
-# Exact palettes. No blue / cyan / violet anywhere.
+# Palettes. ACCENT matches the logo blue (#0061FB family).
 DARK = {
     "BG": "#1C1D20", "PANEL": "#26282C", "FIELD": "#17181A", "LINE": "#3B3E44",
-    "TEXT": "#EDEAE3", "MUTED": "#9A9DA3", "ACCENT": "#C08716", "ON_ACCENT": "#1D1608",
+    "TEXT": "#EDEAE3", "MUTED": "#9A9DA3", "ACCENT": "#2F7FFF", "ON_ACCENT": "#FFFFFF",
     "BTN": "#373A40", "GREEN": "#7FA66A", "RED": "#CF6A5B",
     # derived-only helpers (danger chip), kept in-palette family
     "DANGER_BG": "#3B1D26",
 }
 LIGHT = {
     "BG": "#E7E8E4", "PANEL": "#FAFAF8", "FIELD": "#FFFFFF", "LINE": "#C9CBC5",
-    "TEXT": "#202226", "MUTED": "#62666D", "ACCENT": "#7E4B0A", "ON_ACCENT": "#FFFFFE",
+    "TEXT": "#202226", "MUTED": "#62666D", "ACCENT": "#0061FB", "ON_ACCENT": "#FFFFFF",
     "BTN": "#DDDFD9", "GREEN": "#3F7A3A", "RED": "#A93C2E",
     "DANGER_BG": "#F6E3DE",
 }
