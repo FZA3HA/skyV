@@ -73,11 +73,65 @@ except Exception as _ffmpeg_err:  # never crash on import
 # ---------------------------------------------------------------------------
 # 2. Logging
 # ---------------------------------------------------------------------------
+_SETTINGS_FILE = "skyV_settings.json"
+
+
+def _exe_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def app_data_dir():
+    """Where settings/log live.
+
+    Frozen exe: per-user data folder (%LOCALAPPDATA%\\skyV) so the desktop
+    / install folder only shows the skyV icon - no loose settings/log
+    files next to the exe. Any legacy settings sitting next to the exe
+    are migrated there and removed. Running from source keeps the
+    project folder (portable dev behaviour). SKYV_DATA_DIR overrides.
+    """
+    override = os.environ.get("SKYV_DATA_DIR")
+    if override:
+        return override
+    if not getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(__file__))
+    local = os.environ.get("LOCALAPPDATA", "")
+    if not local:
+        return _exe_dir()
+    base = os.path.join(local, "skyV")
+    try:
+        os.makedirs(base, exist_ok=True)
+    except Exception:
+        return _exe_dir()
+    legacy = os.path.join(_exe_dir(), _SETTINGS_FILE)
+    target = os.path.join(base, _SETTINGS_FILE)
+    if os.path.isfile(legacy) and not os.path.exists(target):
+        try:
+            import shutil
+            shutil.copy2(legacy, target)
+        except Exception:
+            pass
+    # Clean loose files next to the exe so only its icon remains visible.
+    for name in (_SETTINGS_FILE, "skyV.log"):
+        if name == _SETTINGS_FILE and not os.path.exists(target):
+            continue
+        stale = os.path.join(_exe_dir(), name)
+        if os.path.isfile(stale) and os.path.abspath(os.path.dirname(stale)) != os.path.abspath(base):
+            try:
+                os.remove(stale)
+            except Exception:
+                pass
+    return base
+
+
 def _setup_logging():
     candidates = []
-    if getattr(sys, "frozen", False):
-        candidates.append(os.path.dirname(sys.executable))
-    candidates.append(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        candidates.append(app_data_dir())
+    except Exception:
+        pass
+    candidates.append(_exe_dir())
     candidates.append(tempfile.gettempdir())
     for folder in candidates:
         try:
@@ -228,13 +282,6 @@ def load_bundled_fonts():
                 ctypes.windll.gdi32.AddFontResourceExW(path, 0x10, 0)
             except Exception:
                 pass
-
-
-def app_data_dir():
-    """Directory next to the executable (portable settings, never on C:)."""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
 
 
 def probe_media(path):
